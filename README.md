@@ -1,17 +1,19 @@
-# mini-mcp
+# Gemini–Codex MCP
+
+An MCP server that connects Google Gemini to OpenAI Codex on your Mac. Browse allowlisted Git repositories, run coding tasks in the background, and retrieve Git diffs and test results.
 
 用 Gemini 网页查看 Mac 上的测试仓库，也可以让 Gemini 给本机 Codex 派个小任务。Gemini 连到你的 Cloudflare Worker，Worker 把工具请求转给 Mac 上正在运行的 Agent。项目目录和写权限都在 Mac 上管理。
 
 **当前是个人试用版。** 已在隔离仓库 `demo` 验过只读、异步派单、查回结果和换对话续跑。先只接没有敏感信息的测试仓库，准备好后再开启写权限。后续接入正式项目之前，仍需补齐一次性写入授权、带身份核验的遗留进程清理，以及 OAuth 签名与静态 Bearer 凭据的隔离。工具会把选中的代码片段、差异和脱敏结果经 Worker 返回 Gemini。
 
-做完改动后，可以用 [ais-handoff](https://github.com/starql/ais-handoff) 把同一份 Git 改动和测试结果手动送给 AI Studio 普通 Chat 复审。
+做完改动后，可以用本机的 `ais-handoff` 把同一份 Git 改动和测试结果手动送给 AI Studio 普通 Chat 复审。[Codex–AI Studio Handoff](https://github.com/starql/codex-ai-studio-handoff)
 
 ## 准备什么
 
 - 一台 Mac、Node.js **24.5+** 和 Git。现有安装用 Node **24.22.2** 测过。Agent 和 Worker 的源码没有第三方运行依赖，部署时 `npx` 会单独调用 Wrangler。
 - 一个自己的 Cloudflare 账户，一个能在 Gemini 网页添加自定义关联应用的账号。入口、地区和账号条件看 [Gemini 官方说明](https://support.google.com/gemini/answer/17209137)。
 - 本机可用的 Codex CLI 和已登录的 Codex 会话。只读阶段可以先跳过 Codex 登录，开启派单前再确认。
-- `ais-handoff` 提供的共享敏感规则，默认放在 `~/.ai-workbench/rules/sensitive.json`。[查看规则文件](https://github.com/starql/ais-handoff/blob/main/rules/sensitive.json)
+- `ais-handoff` 提供的共享敏感规则，默认放在 `~/.ai-workbench/rules/sensitive.json`。[查看规则文件](https://github.com/starql/codex-ai-studio-handoff/blob/main/rules/sensitive.json)
 
 下面的命令按项目放在 `~/GY_Projects/mini-mcp` 编写。**已经部署好的人直接看「第一次在 Gemini 用」和「管理目录」。**
 
@@ -19,8 +21,8 @@
 
 ```sh
 mkdir -p ~/GY_Projects
-git clone https://github.com/starql/mini-mcp.git ~/GY_Projects/mini-mcp
-git clone https://github.com/starql/ais-handoff.git ~/GY_Projects/ais-handoff
+git clone https://github.com/starql/gemini-codex-mcp.git ~/GY_Projects/mini-mcp
+git clone https://github.com/starql/codex-ai-studio-handoff.git ~/GY_Projects/ais-handoff
 ```
 
 ## 1. 部署一个独立的 Worker
