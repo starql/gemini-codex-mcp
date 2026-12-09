@@ -1,0 +1,317 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { test } from 'node:test';
+import worker, { DeviceHub, TOOLS } from '../worker/worker.mjs';
+
+const origin = 'https://mini-mcp.fixture.invalid';
+const deviceId = 'fixture-device';
+const endpoint = `/u/${deviceId}/mcp`;
+const resource = origin + endpoint;
+const agentPath = `/u/${deviceId}/agent`;
+const callback = 'https://oauth-redirect.googleusercontent.com/a/fixture';
+const verifier = 'abcd'.repeat(15);
+const challenge = createHash('sha256').update(verifier).digest('base64url');
+
+class MemoryStorage {
+  values = new Map();
+  scheduled = null;
+  queue = Promise.resolve();
+
+  async get(key) { return structuredClone(this.values.get(key)); }
+  async put(key, value) { this.values.set(key, structuredClone(value)); }
+  async delete(key) { return this.values.delete(key); }
+  async getAlarm() { return this.scheduled; }
+  async setAlarm(time) { this.scheduled = time; }
+  async list({ prefix }) {
+    return new Map([...this.values].filter(([key]) => key.startsWith(prefix)));
+  }
+
+  transaction(fn) {
+    const result = this.queue.then(async () => {
+      const saved = structuredClone(this.values);
+      const savedAlarm = this.scheduled;
+      try {
+        return await fn(this);
+      } catch (error) {
+        this.values = saved;
+        this.scheduled = savedAlarm;
+        throw error;
+      }
+    });
+    this.queue = result.catch(() => {});
+    return result;
+  }
+}
+
+function fixture() {
+  const hubs = new Map();
+  function hub(name) {
+    if (!hubs.has(name)) {
+      const sockets = [];
+      const storage = new MemoryStorage();
+      const context = { storage, getWebSockets: () => sockets, acceptWebSocket: socket => sockets.push(socket) };
+      hubs.set(name, { instance: new DeviceHub(context), storage, sockets });
+    }
+    return hubs.get(name);
+  }
+  const env = {
+    DEFAULT_DEVICE_ID: deviceId,
+    DEFAULT_DEVICE_TOKEN: 'fixture-bearer-placeholder',
+    AGENT_KEY: 'fixture-agent-placeholder',
+    OAUTH_PIN: 'fixture-pin-placeholder',
+    DEVICE_HUB: { idFromName: name => name, get: name => hub(name).instance },
+  };
+  const send = (path, options) => worker.fetch(new Request(origin + path, options), env);
+  const post = (path, value, headers = {}) => send(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
+    body: new URLSearchParams(value),
+  });
+  const register = (redirects = [callback], method = 'none') => send('/register', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: redirects, token_endpoint_auth_method: method }),
+  });
+  const mcp = (input, authorization = env.DEFAULT_DEVICE_TOKEN, suffix = '') => send(endpoint + suffix, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(authorization ? { authorization: 'Bearer ' + authorization } : {}) },
+    body: JSON.stringify(input),
+  });
+  return { hub, env, send, register, post, mcp };
+}
+
+function authorizeFields(client, overrides = {}) {
+  return {
+    client_id: client.client_id, redirect_uri: client.redirect_uris[0],
+    response_type: 'code', code_challenge: challenge, code_challenge_method: 'S256',
+    resource, scope: 'mcp', state: 'test', ...overrides,
+  };
+}
+
+async function authorizedCode(f, client, overrides = {}) {
+  const result = await f.post('/authorize', { ...authorizeFields(client, overrides), pin: f.env.OAUTH_PIN }, { origin });
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('referrer-policy'), 'no-referrer');
+  assert.doesNotMatch(result.headers.get('content-security-policy'), /form-action/);
+  const html = await result.text();
+  const href = html.match(/<a href="([^"]+)"/)[1].replaceAll('&amp;', '&');
+  const redirected = new URL(href);
+  assert.match(html, /http-equiv="refresh"/);
+  assert.match(redirected.searchParams.get('code'), /^[a-f0-9]{64}$/);
+  return redirected;
+}
+
+function exchangeFields(client, code, overrides = {}) {
+  return {
+    grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: client.redirect_uris[0],
+    client_id: client.client_id, resource, ...overrides,
+  };
+}
+
+async function sse(response) {
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /text\/event-stream/);
+  return JSON.parse((await response.text()).match(/^data: (.*)$/m)[1]);
+}
+
+test('发现元数据绑定设备，动态注册允许六个 Google 回调并拒绝无效地址', async () => {
+  const f = fixture();
+  for (const suffix of ['', endpoint]) {
+    const meta = await (await f.send('/.well-known/oauth-protected-resource' + suffix)).json();
+    assert.deepEqual(meta, {
+      resource, authorization_servers: [origin], scopes_supported: ['mcp'], bearer_methods_supported: ['header'],
+    });
+  }
+  assert.equal((await f.send('/.well-known/oauth-protected-resource/u/another-device/mcp')).status, 404);
+  for (const discovery of ['oauth-authorization-server', 'openid-configuration']) {
+    const metadata = await (await f.send('/.well-known/' + discovery)).json();
+    assert.equal(metadata.registration_endpoint, origin + '/register');
+    assert.deepEqual(metadata.code_challenge_methods_supported, ['S256']);
+    assert.deepEqual(metadata.token_endpoint_auth_methods_supported, ['none', 'client_secret_post', 'client_secret_basic']);
+  }
+  const addresses = ['', '-sandbox', '-test'].flatMap(suffix => ['a', 'r'].map(prefix =>
+    `https://oauth-redirect${suffix}.googleusercontent.com/${prefix}/fixture`));
+  const registered = await f.register(addresses);
+  assert.equal(registered.status, 201);
+  const client = await registered.json();
+  assert.deepEqual(client.redirect_uris, addresses);
+  assert.match(client.client_id, /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
+  assert.equal(client.client_secret, undefined);
+  for (const addressesToReject of [
+    Array(9).fill(callback),
+    ['https://outside.invalid/a/fixture'],
+    [callback.replace('https:', 'http:')],
+    [callback.replace('https://', 'https://user@')],
+    [callback + '#hash'],
+    [callback.replace('/a/', '/bad/')],
+    [callback.replace('/a/', '/r/../a/')],
+    [callback.replace('/a/', ':444/a/')],
+    [callback + 'x'.repeat(512)],
+  ]) {
+    assert.equal((await f.register(addressesToReject)).status, 400);
+  }
+});
+
+test('授权页保留长 state、限制 Origin、要求 PKCE S256 并精确绑定回调与 resource', async () => {
+  const f = fixture();
+  const client = await (await f.register()).json();
+  const state = 'state-'.repeat(400) + '<&"';
+  const params = authorizeFields(client, { state });
+  const response = await f.send('/authorize?' + new URLSearchParams(params));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('referrer-policy'), 'strict-origin');
+  assert.match(response.headers.get('content-security-policy'), /form-action 'self'/);
+  assert.match(await response.text(), /&lt;&amp;&quot;/);
+  for (const headers of [{}, { origin: 'https://untrusted.invalid' }]) {
+    assert.equal((await f.post('/authorize', { ...params, pin: f.env.OAUTH_PIN }, headers)).status, 403);
+  }
+  for (const overrides of [
+    { code_challenge: 'x'.repeat(42) },
+    { code_challenge_method: 'plain' },
+    { redirect_uri: callback + '?new=1' },
+    { resource: origin + '/other' },
+    { scope: 'unrelated' },
+    { state: 'x'.repeat(4097) },
+    { client_id: client.client_id + 'X' },
+  ]) {
+    assert.equal((await f.send('/authorize?' + new URLSearchParams({ ...params, ...overrides }))).status, 400);
+  }
+  const redirected = await authorizedCode(f, client, { state });
+  assert.equal(redirected.searchParams.get('state'), state);
+  const emptyOptional = { ...params, scope: '', resource: '' };
+  assert.equal((await f.send('/authorize?' + new URLSearchParams(emptyOptional))).status, 200);
+  const emptyRedirected = await authorizedCode(f, client, { state, scope: '', resource: '' });
+  assert.equal(emptyRedirected.searchParams.get('state'), state);
+});
+
+test('PIN 连错五次锁定，成功可重置未锁定计数', async () => {
+  const f = fixture();
+  const client = await (await f.register()).json();
+  const check = pin => f.post('/authorize', { ...authorizeFields(client), pin }, { origin });
+  for (let i = 0; i < 4; i++) assert.equal((await check('wrong')).status, 403);
+  assert.equal((await check(f.env.OAUTH_PIN)).status, 200);
+  for (let i = 0; i < 4; i++) assert.equal((await check('wrong')).status, 403);
+  assert.equal((await check('wrong')).status, 429);
+  assert.equal((await check(f.env.OAUTH_PIN)).status, 429);
+});
+
+test('三种客户端认证均可兑换，错 PKCE 不消费授权码且并发重放只成功一次', async () => {
+  const f = fixture();
+  for (const method of ['none', 'client_secret_post', 'client_secret_basic']) {
+    const client = await (await f.register([callback], method)).json();
+    const issued = await authorizedCode(f, client);
+    const fields = exchangeFields(client, issued.searchParams.get('code'));
+    const headers = {};
+    if (method === 'client_secret_post') fields.client_secret = client.client_secret;
+    if (method === 'client_secret_basic') {
+      delete fields.client_id;
+      headers.authorization = 'Basic ' + btoa(client.client_id + ':' + client.client_secret);
+    }
+    const invalid = await f.post('/token', { ...fields, code_verifier: 'a'.repeat(48) }, headers);
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).error, 'invalid_grant');
+    const responses = await Promise.all([f.post('/token', fields, headers), f.post('/token', fields, headers)]);
+    assert.deepEqual(responses.map(response => response.status).sort(), [200, 400]);
+    const tokens = await responses.find(response => response.ok).json();
+    assert.equal(tokens.expires_in, 2_592_000);
+    assert.equal(tokens.token_type, 'Bearer');
+    const response = await sse(await f.mcp({ jsonrpc: '2.0', id: 1, method: 'initialize' }, tokens.access_token));
+    assert.match(response.result.instructions, /repo_list.*code_search.*file_read.*分段.*coder_start/);
+    assert.match(response.result.instructions, /立刻回复用户 job_id 并结束当前回合.*严禁在同一轮调用 coder_check/);
+    assert.match(response.result.instructions, /等待用户告知任务已完成后，再调用一次 coder_check/);
+    assert.match(response.result.instructions, /running.*不自动重试/);
+    assert.match(response.result.instructions, /完成一个大阶段后.*新开干净对话/);
+    assert.match(response.result.instructions, /context_hint.*回复末尾.*新开干净对话/);
+    assert.match(response.result.instructions, /视频、音频或大量截图.*纯文本要点.*新开纯文本对话.*改代码/);
+    assert.match(response.result.instructions, /coder_start 前写清具体目标文件和验证命令.*recent_jobs 或 coder_check.*resume_id/);
+    assert.match(response.result.instructions, /recent_jobs 承接项目进度.*map_file/);
+    assert.equal((await responses.find(response => !response.ok).json()).error, 'invalid_grant');
+  }
+});
+
+test('授权码使用摘要作键并通过 alarm 清除过期项', async () => {
+  const f = fixture();
+  const client = await (await f.register()).json();
+  const issued = await authorizedCode(f, client);
+  const code = issued.searchParams.get('code');
+  const { storage, instance } = f.hub('oauth-codes');
+  const key = 'oauth-code:' + createHash('sha256').update(code).digest('hex');
+  const record = await storage.get(key);
+  assert.equal(record.expires, await storage.getAlarm());
+  await storage.put(key, { ...record, expires: Date.now() - 1 });
+  await instance.alarm();
+  assert.equal(await storage.get(key), undefined);
+  assert.equal((await f.post('/token', exchangeFields(client, code))).status, 400);
+});
+
+test('MCP Bearer 认证、SSE、工具转发和禁用路由', async () => {
+  const f = fixture();
+  const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
+  assert.equal((await f.send(endpoint, { method: 'HEAD' })).status, 200);
+  assert.equal((await f.send(endpoint, { method: 'OPTIONS' })).status, 204);
+  assert.equal((await f.send(endpoint, { method: 'DELETE', headers: { authorization: 'Bearer ' + f.env.DEFAULT_DEVICE_TOKEN } })).status, 204);
+  assert.equal((await f.mcp({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
+  assert.deepEqual((await sse(await f.mcp(ping))).result, {});
+  assert.deepEqual((await sse(await f.mcp({ ...ping, method: 'tools/list' }))).result.tools, TOOLS);
+  assert.equal(TOOLS.length, 7);
+
+  const stream = await f.send(endpoint, { headers: { authorization: 'Bearer ' + f.env.DEFAULT_DEVICE_TOKEN } });
+  const reader = stream.body.getReader();
+  assert.match(new TextDecoder().decode((await reader.read()).value), /keepalive/);
+  await reader.cancel();
+  for (const unauthorized of [await f.mcp(ping, 'invalid'), await f.mcp(ping, '', '?token=' + f.env.DEFAULT_DEVICE_TOKEN)]) {
+    assert.equal(unauthorized.status, 401);
+    assert.equal(unauthorized.headers.get('www-authenticate'),
+      `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${endpoint}", scope="mcp"`);
+  }
+
+  const call = { ...ping, method: 'tools/call', params: { name: 'repo_list', arguments: {} } };
+  assert.equal((await sse(await f.mcp(call))).result.isError, true);
+  const { sockets, instance } = f.hub('device:' + deviceId);
+  const socket = {
+    readyState: 1,
+    send(raw) {
+      const request = JSON.parse(raw);
+      assert.equal(request.tool, 'repo_list');
+      assert.deepEqual(request.args, {});
+      instance.webSocketMessage(this, JSON.stringify({ id: request.id, result: [{ project: 'demo' }] }));
+    },
+  };
+  sockets.push(socket);
+  const response = await sse(await f.mcp(call));
+  assert.deepEqual(JSON.parse(response.result.content[0].text), [{ project: 'demo' }]);
+  assert.equal((await sse(await f.mcp({ ...call, params: { name: 'file_read', arguments: { project: 'demo' } } }))).error.code, -32602);
+
+  const nullOptional = { ...call, params: { name: 'repo_list', arguments: { project: null, path: null, depth: null } } };
+  assert.deepEqual(JSON.parse((await sse(await f.mcp(nullOptional))).result.content[0].text), [{ project: 'demo' }]);
+  for (const args of [{ project: 'demo', path: null }, { project: 'demo', path: 'a.txt', unknown: null }]) {
+    const invalid = { ...call, params: { name: 'file_read', arguments: args } };
+    assert.equal((await sse(await f.mcp(invalid))).error.code, -32602);
+  }
+
+  const ws = { headers: { upgrade: 'websocket' } };
+  assert.equal((await f.send('/u/other-device/agent?key=' + f.env.AGENT_KEY, ws)).status, 404);
+  assert.equal((await f.send('/u/other-device/mcp', { method: 'HEAD' })).status, 404);
+  assert.equal((await f.send(agentPath + '?key=wrong', ws)).status, 403);
+  for (const path of ['/api/auth/login', '/api/free-review', `/u/${deviceId}/status`, '/status']) {
+    assert.equal((await f.send(path)).status, 404);
+  }
+  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '1.0.0' });
+});
+
+test('Agent 升级只在正确密钥下转发，内部请求不携带密钥', async () => {
+  const f = fixture();
+  const { instance } = f.hub('device:' + deviceId);
+  let forwarded = 0;
+  instance.fetch = request => {
+    forwarded++;
+    assert.equal(new URL(request.url).pathname, '/connect');
+    assert.equal(new URL(request.url).search, '');
+    assert.equal(request.headers.get('upgrade'), 'websocket');
+    return new Response(null, { status: 204 });
+  };
+  const ws = { headers: { upgrade: 'websocket' } };
+  assert.equal((await f.send(agentPath + '?key=' + f.env.AGENT_KEY, ws)).status, 204);
+  assert.equal((await f.send(agentPath + '?key=' + f.env.AGENT_KEY + '&key=duplicate', ws)).status, 403);
+  assert.equal((await f.send(agentPath + '?key=' + f.env.AGENT_KEY)).status, 426);
+  assert.equal(forwarded, 1);
+});

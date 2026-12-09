@@ -1,0 +1,18 @@
+{
+  "workerUrl": "https://worker.example.invalid",
+  "deviceId": "YOUR_DEVICE_ID",
+  "agentKey": "REPLACE_WITH_AGENT_KEY",
+  "timeoutMs": 600000,
+  "projects": {
+    "demo": {
+      "path": "/absolute/path/to/project",
+      "allowCoder": false
+    }
+  },
+  "engines": {
+    "codex": {
+      "type": "codex",
+      "command": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    }
+  }
+}

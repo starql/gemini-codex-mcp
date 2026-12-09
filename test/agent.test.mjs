@@ -1,0 +1,617 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import http from 'node:http';
+import { EventEmitter, once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createAgent } from '../agent/agent.mjs';
+
+const fakeKey = ['sk', 'test', '1234567890abcdefghij'].join('-');
+const mockSession = '11111111-2222-4333-8444-555555555555';
+const rulesSource = path.join(process.env.AI_WORKBENCH_DIR ?? path.join(os.homedir(), '.ai-workbench'), 'rules', 'sensitive.json');
+const mode = file => fs.statSync(file).mode & 0o777;
+
+function git(repo, ...args) {
+  const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+
+function repoAt(root, name) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir);
+  git(dir, 'init', '-qb', 'main');
+  fs.writeFileSync(path.join(dir, 'code.txt'), 'line one\nold-token\nlast line\n');
+  fs.writeFileSync(path.join(dir, '.env'), 'DUMMY=hidden-fixture\n');
+  git(dir, 'add', 'code.txt', '.env');
+  const tree = git(dir, 'write-tree');
+  const head = git(dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit-tree', tree, '-m', 'Fixture baseline');
+  git(dir, 'update-ref', 'refs/heads/main', head);
+  return dir;
+}
+
+function fixture(t, options = {}) {
+  const notices = [];
+  t.mock.method(console, 'log', message => notices.push(message));
+  const root = fs.mkdtempSync('/tmp/mini-mcp-test-');
+  const workbench = path.join(root, 'workbench');
+  const repo = repoAt(root, 'repo');
+  const secondary = repoAt(root, 'secondary');
+  const script = path.join(root, 'mock.mjs');
+  fs.mkdirSync(path.join(workbench, 'rules'), { recursive: true });
+  fs.copyFileSync(rulesSource, path.join(workbench, 'rules', 'sensitive.json'));
+  fs.writeFileSync(script, `
+    import fs from 'node:fs';
+    let task = '';
+    for await (const part of process.stdin) task += part;
+    if (task === 'fail' || task === 'expire') {
+      for (let i = 1; i <= 20; i++) {
+        console.log('out-' + i);
+        console.error(i === 20 ? 'diagnostic ${fakeKey}' : 'err-' + i);
+      }
+      if (task === 'fail') process.exitCode = 2;
+      else setInterval(() => {}, 10000);
+    } else if (task === 'hold') {
+      console.log('awake ' + process.pid);
+      setInterval(() => {}, 10000);
+    } else {
+      if (process.argv[2]) console.log('resumed ' + process.argv[2]);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      fs.writeFileSync('code.txt', 'line one\\nmock-change\\nlast line\\n');
+      if (task === 'edit with session') {
+        console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(mockSession)}}));
+      }
+      console.log('tests ok');
+      console.error('diagnostic ${fakeKey}');
+    }
+  `);
+  const config = {
+    workerUrl: 'https://worker.example.invalid', deviceId: 'fixture_mac', agentKey: 'test-only-agent-fixture',
+    projects: {
+      demo: { path: repo, allowCoder: true },
+      readonly: { path: repo, allowCoder: false },
+      other: { path: secondary, allowCoder: true },
+    },
+    engines: { mock: { type: 'command', command: process.execPath, args: [script] } },
+    ...options,
+  };
+  const agents = [];
+  const openAgent = () => {
+    const agent = createAgent(config, { workbench });
+    agents.push(agent);
+    return agent;
+  };
+  const agent = openAgent();
+  t.after(async () => {
+    try {
+      await Promise.all(agents.map(item => item.close()));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  const call = (name, args = {}) => agent.call(name, args);
+  return { root, repo, workbench, config, call, openAgent, notices, state: path.join(workbench, 'run', 'mini-mcp-jobs.json') };
+}
+
+async function eventually(check, accept) {
+  const finish = Date.now() + 6500;
+  do {
+    const result = await check();
+    if (accept(result)) return result;
+    await delay(30);
+  } while (Date.now() < finish);
+  assert.fail('等待 mock 任务超时');
+}
+
+function text(value) {
+  return JSON.stringify(value);
+}
+
+test('四个只读工具按白名单返回真实内容并拒绝敏感数据及越界软链', async t => {
+  const { root, repo, call } = fixture(t);
+  const outside = path.join(root, 'outside.txt');
+  fs.writeFileSync(outside, 'outside secret content\n');
+  fs.symlinkSync(outside, path.join(repo, 'escape.txt'));
+  fs.symlinkSync(path.join(repo, '.env'), path.join(repo, 'alias.txt'));
+  fs.writeFileSync(path.join(repo, 'credential.txt'), `first safe\nmatching ${fakeKey}\nmatching ordinary line\n`);
+  fs.writeFileSync(path.join(repo, 'huge.txt'), 'a'.repeat(200 * 1024 + 1));
+  fs.writeFileSync(path.join(repo, 'binary.bin'), Buffer.from([0, 255, 4]));
+
+  const list = text(await call('repo_list'));
+  for (const word of ['demo', 'readonly', 'allowCoder', 'mock']) assert.ok(list.includes(word));
+  const tree = text(await call('repo_list', { project: 'demo', depth: 1 }));
+  assert.match(tree, /code\.txt/);
+  for (const name of ['.env', 'escape.txt', 'huge.txt', 'binary.bin', 'alias.txt']) assert.ok(!tree.includes(name), name);
+  await assert.rejects(() => call('repo_list', { project: 'unlisted' }));
+
+  const page = text(await call('file_read', { project: 'demo', path: 'code.txt', offset: 2, limit: 1 }));
+  assert.match(page, /old-token/);
+  assert.match(page, /2/);
+  assert.doesNotMatch(page, /line one|last line/);
+  for (const file of ['.env', 'escape.txt', 'alias.txt', 'huge.txt', 'binary.bin', '../outside.txt']) {
+    await assert.rejects(() => call('file_read', { project: 'demo', path: file }));
+  }
+  await assert.rejects(() => call('file_read', { project: 'demo', path: 'credential.txt', limit: 2 }), error => {
+    assert.match(error.message, /sk-token/);
+    assert.match(error.message, /2/);
+    assert.ok(!error.message.includes(fakeKey));
+    return true;
+  });
+  const matches = text(await call('code_search', { project: 'demo', pattern: 'matching|hidden-fixture|outside secret', glob: '*.txt' }));
+  assert.match(matches, /matching ordinary line/);
+  assert.doesNotMatch(matches, /hidden-fixture|outside secret/);
+  assert.ok(!matches.includes(fakeKey));
+
+  fs.writeFileSync(path.join(repo, '.env'), 'DUMMY=hidden-update\n');
+  fs.writeFileSync(path.join(repo, 'code.txt'), 'line one\nnew change\nlast line\n');
+  const status = await call('git_inspect', { project: 'demo', include_diff: true });
+  assert.equal(status.branch, 'main');
+  assert.equal(status.head, git(repo, 'rev-parse', '--short', 'HEAD'));
+  assert.match(text(status), /new change|Fixture baseline/);
+  assert.doesNotMatch(text(status), /hidden-fixture|hidden-update/);
+  await assert.rejects(() => call('git_inspect', { project: 'demo', path: '.env', include_diff: true }));
+
+  fs.writeFileSync(path.join(repo, 'code.txt'), `line one\n${fakeKey}\n`);
+  git(repo, 'add', 'code.txt');
+  fs.writeFileSync(path.join(repo, 'code.txt'), 'line one\nordinary\n');
+  await assert.rejects(() => call('git_inspect', { project: 'demo', include_diff: true }), error => {
+    assert.match(error.message, /sk-token/);
+    assert.ok(!error.message.includes(fakeKey));
+    return true;
+  });
+});
+
+test('mock coder 异步返回，锁同项目，对日志脱敏并读回真实 Git 差异', async t => {
+  const { call, repo, state } = fixture(t);
+  await assert.rejects(() => call('coder_start', { project: 'readonly', engine: 'mock', task: 'edit' }), /allowCoder/);
+  await assert.rejects(() => call('coder_start', { project: 'demo', engine: 'mock', task: fakeKey }), /sk-token/);
+  const start = Date.now();
+  const job = await call('coder_start', { project: 'demo', engine: 'mock', task: 'edit' });
+  assert.equal(job.status, 'running');
+  assert.equal(job.base_head, git(repo, 'rev-parse', '--short', 'HEAD'));
+  assert.ok(Date.now() - start < 1000);
+  await assert.rejects(() => call('coder_start', { project: 'demo', engine: 'mock', task: 'another' }), new RegExp(job.job_id));
+  const done = await eventually(() => call('coder_check', { job_id: job.job_id }), value => value.status !== 'running');
+  assert.equal(done.status, 'done');
+  assert.equal(done.exit_code, 0);
+  assert.ok(!Object.hasOwn(done, 'stdout') && !Object.hasOwn(done, 'stderr'));
+  const withTail = await call('coder_check', { job_id: job.job_id, tail_lines: 1, include_diff: false });
+  assert.equal(withTail.stdout, 'tests ok');
+  assert.match(withTail.stderr, /已隐藏疑似密钥行/);
+  assert.ok(!withTail.stderr.includes(fakeKey));
+  assert.equal(done.redacted_count, 1);
+  assert.ok(!Object.hasOwn(done, 'resume_id'));
+  assert.match(text(done.git), /mock-change/);
+  assert.match(git(repo, 'diff'), /mock-change/);
+  assert.equal(mode(state), 0o600);
+  assert.ok(!fs.readFileSync(state, 'utf8').includes(fakeKey));
+});
+
+test('同项目会话可跨 Agent 实例续跑，禁止跨项目引用', async t => {
+  const { call, openAgent, state } = fixture(t);
+  const job = await call('coder_start', { project: 'demo', engine: 'mock', task: 'edit with session' });
+  const done = await eventually(() => call('coder_check', { job_id: job.job_id }), value => value.status !== 'running');
+  assert.equal(done.resume_id, mockSession);
+  const restarted = openAgent();
+  await assert.rejects(() => restarted.call('coder_start', {
+    project: 'other', engine: 'mock', task: 'edit', resume_id: mockSession,
+  }), /未绑定/);
+  const resumed = await restarted.call('coder_start', { project: 'demo', engine: 'mock', task: 'edit', resume_id: mockSession });
+  const response = await eventually(() => restarted.call('coder_check', { job_id: resumed.job_id, include_diff: false, tail_lines: 5 }), value => value.status !== 'running');
+  assert.match(response.stdout, new RegExp('resumed ' + mockSession));
+  // 等过旧实例的日志自动保存周期，确保它不会覆盖新实例的记录。
+  await delay(550);
+  const saved = JSON.parse(fs.readFileSync(state, 'utf8'));
+  assert.equal(saved.length, 2);
+});
+
+test('coder_stop 终止真实 mock 进程，重新启动后仍可查到 stopped', async t => {
+  const { call, openAgent } = fixture(t);
+  const job = await call('coder_start', { project: 'demo', engine: 'mock', task: 'hold' });
+  const running = await eventually(() => call('coder_check', { job_id: job.job_id, tail_lines: 1 }), value => /awake/.test(value.stdout));
+  const pid = Number(/awake (\d+)/.exec(running.stdout)[1]);
+  const stopped = await call('coder_stop', { job_id: job.job_id });
+  assert.equal(stopped.status, 'stopped');
+  assert.equal(stopped.stopped, true);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  assert.equal((await openAgent().call('coder_check', { job_id: job.job_id })).status, 'stopped');
+});
+
+test('执行超时终止，重启时将遗留 running 标为 failed', async t => {
+  const { call, openAgent, state } = fixture(t, { timeoutMs: 350 });
+  const job = await call('coder_start', { project: 'demo', engine: 'mock', task: 'hold' });
+  const timedOut = await eventually(() => call('coder_check', { job_id: job.job_id }), value => value.status !== 'running');
+  assert.equal(timedOut.status, 'timeout');
+  const [saved] = JSON.parse(fs.readFileSync(state, 'utf8'));
+  saved.status = 'running';
+  delete saved.finished_at;
+  fs.writeFileSync(state, JSON.stringify([saved]));
+  const recovered = await openAgent().call('coder_check', { job_id: job.job_id, include_diff: false });
+  assert.equal(recovered.status, 'failed');
+  assert.match(recovered.reason, /重启/);
+});
+
+test('Codex 类型使用指定绝对二进制、写入沙箱参数和 stdin，续跑时把参数置于 resume 前', async t => {
+  const { root, repo, workbench, config } = fixture(t);
+  const executable = path.join(root, 'codex-fixture.mjs');
+  fs.writeFileSync(executable, `#!${process.execPath}
+    let input = '';
+    for await (const part of process.stdin) input += part;
+    console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(mockSession)}}));
+    console.log(JSON.stringify({args:process.argv.slice(2), input}));
+  `, { mode: 0o700 });
+  const agent = createAgent({ ...config, engines: { codex: { type: 'codex', command: executable } } }, { workbench });
+  t.after(() => agent.close());
+  async function invoke(task, resume) {
+    const job = await agent.call('coder_start', { project: 'demo', task, ...(resume ? { resume_id: resume } : {}) });
+    const done = await eventually(() => agent.call('coder_check', { job_id: job.job_id, tail_lines: 2 }), value => value.status !== 'running');
+    assert.equal(done.status, 'done');
+    assert.equal(done.resume_id, mockSession);
+    const result = JSON.parse(done.stdout.split('\n').at(-1));
+    assert.match(result.input, /严禁执行 git commit 或 git push/);
+    assert.ok(result.input.endsWith(task));
+    assert.ok(!result.args.includes(task));
+    return result.args;
+  }
+  const args = await invoke('修改测试项目\n保留这行');
+  assert.equal(args[0], 'exec');
+  assert.equal(args[args.indexOf('-C') + 1], fs.realpathSync(repo));
+  assert.equal(args[args.indexOf('-s') + 1], 'workspace-write');
+  assert.ok(args.includes('--json'));
+  assert.deepEqual(await invoke('继续检查这个任务', mockSession), [...args.slice(0, -1), 'resume', mockSession, '-']);
+});
+
+test('本机原生 WSS 走隔离代理，拒绝第二实例，日志不含反连口令', async t => {
+  const { root, workbench, config } = fixture(t);
+  const local = http.createServer();
+  const connected = once(local, 'connect').then(([request]) => request.url);
+  local.on('connect', (_request, socket) => {
+    // 本地返回固定响应，所有重试都不发送到公网。
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+  });
+  local.listen(0, '127.0.0.1');
+  await once(local, 'listening');
+  t.after(() => local.close());
+  const configFile = path.join(root, 'config.json');
+  fs.writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
+  const endpoint = `http://127.0.0.1:${local.address().port}`;
+  const env = { ...process.env, AI_WORKBENCH_DIR: workbench, NODE_USE_ENV_PROXY: '1',
+    HTTPS_PROXY: endpoint, https_proxy: endpoint, HTTP_PROXY: endpoint, http_proxy: endpoint, NO_PROXY: '', no_proxy: '' };
+  const args = [fileURLToPath(new URL('../agent/agent.mjs', import.meta.url)), '--config', configFile];
+  const first = spawn(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = once(first, 'close');
+  t.after(async () => { first.kill('SIGKILL'); await exited; });
+  let logs = '';
+  for (const stream of [first.stdout, first.stderr]) stream.on('data', data => { logs += data; });
+  const controller = new AbortController();
+  try {
+    const target = await Promise.race([connected, delay(3000, null, { signal: controller.signal })]);
+    assert.equal(target, 'worker.example.invalid:443');
+    const second = spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: 2000 });
+    assert.equal(second.status, 1);
+    assert.match(second.stderr, /另一个 mini-mcp Agent 正在运行/);
+    await eventually(() => logs, value => /关闭码 1006/.test(value));
+    assert.ok(!logs.includes(config.agentKey));
+    assert.doesNotMatch(logs, /worker\.example\.invalid|\?key=/);
+    first.kill('SIGTERM');
+    const [exit] = await exited;
+    assert.equal(exit, 0);
+    assert.equal(fs.existsSync(path.join(workbench, 'run', 'mini-mcp.lock')), false);
+  } finally {
+    controller.abort();
+  }
+});
+
+test('长日志保留会话 ID 与正常内容，超长行只截断，跨窗口和私钥块按命中计数', async t => {
+  const { root, workbench, config, state } = fixture(t);
+  const script = path.join(root, 'long-output.mjs');
+  const key = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+  const end = ['-----END ', 'PRIVATE KEY-----'].join('');
+  const body = 'fixture-private-block-body';
+  const late = 'outside-capture-' + 'Z'.repeat(280_000);
+  fs.writeFileSync(script, `
+    import { setTimeout as pause } from 'node:timers/promises';
+    console.log(JSON.stringify({ details: 'E'.repeat(90_000), type:'thread.started',
+      thread_id:${JSON.stringify(mockSession)} }));
+    console.log('regular-' + 'a'.repeat(9000));
+    console.log('plain-long-' + '文'.repeat(24_000));
+    console.log('truncated-entirely-' + 'Y'.repeat(300_000));
+    console.log('g'.repeat(32728) + ' AI' + 'za' + '0'.repeat(36) + ' '.repeat(40_000));
+    process.stdout.write('B'.repeat(32764) + ' sk-');
+    await pause(25);
+    console.log('test-1234567890abcdefghij' + ' '.repeat(80_000));
+    console.log(JSON.stringify({ details: ${JSON.stringify(late)} + ' api_key = "abcd1234efgh5678ijkl"' }));
+    console.log('api_key = "' + 'X'.repeat(100_000) + '"');
+    console.error(${JSON.stringify(late + ' ' + key)});
+    console.error(${JSON.stringify(body)});
+    console.error(${JSON.stringify(end)});
+    console.error('stderr normal');
+  `);
+  const agent = createAgent({ ...config, engines: { mock: { type: 'command', command: process.execPath, args: [script] } } }, { workbench });
+  t.after(() => agent.close());
+  const job = await agent.call('coder_start', { project: 'demo', engine: 'mock', task: 'fixture' });
+  const done = await eventually(() => agent.call('coder_check', { job_id: job.job_id, include_diff: false, tail_lines: 20 }), value => value.status !== 'running');
+  assert.equal(done.status, 'done');
+  assert.equal(done.resume_id, mockSession);
+  const lines = done.stdout.split('\n');
+  assert.match(lines[0], /^\{"details":"E+\[行过长已截断\]$/);
+  assert.equal(lines[1], 'regular-' + 'a'.repeat(9000));
+  assert.match(lines[2], /^plain-long-文+\[行过长已截断\]$/);
+  assert.equal(lines[3], '[行过长已截断]');
+  assert.match(lines[4], /\[行过长已截断\]$/);
+  assert.deepEqual(lines.slice(5), Array(3).fill('[已隐藏疑似密钥行]'));
+  assert.equal(done.redacted_count, 6);
+  assert.match(done.stderr, /^(?:\[已隐藏疑似密钥行\]\n){3}stderr normal$/);
+  const saved = fs.readFileSync(state, 'utf8');
+  for (const forbidden of [fakeKey, body, 'abcd1234efgh5678ijkl', key]) assert.ok(!saved.includes(forbidden));
+});
+
+test('基线允许新仓库无 HEAD，并可完成超过旧截止时间的 Git 检查', async t => {
+  const { root, repo, call } = fixture(t);
+  git(repo, 'symbolic-ref', 'HEAD', 'refs/heads/unborn-fixture');
+  const dir = path.join(root, 'commands');
+  fs.mkdirSync(dir);
+  const realGit = spawnSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(path.isAbsolute(realGit));
+  fs.writeFileSync(path.join(dir, 'git'), `#!${process.execPath}
+    import { spawnSync } from 'node:child_process';
+    import { setTimeout as pause } from 'node:timers/promises';
+    const args = process.argv.slice(2);
+    if (args.includes('--show-toplevel')) await pause(900);
+    const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+    process.exitCode = result.status ?? 1;
+  `, { mode: 0o700 });
+  const previousPath = process.env.PATH;
+  let job;
+  try {
+    process.env.PATH = dir + path.delimiter + previousPath;
+    job = await call('coder_start', { project: 'demo', engine: 'mock', task: 'edit' });
+  } finally {
+    process.env.PATH = previousPath;
+  }
+  assert.equal(job.status, 'running');
+  assert.equal(job.base_head, null);
+  const done = await eventually(() => call('coder_check', { job_id: job.job_id }), value => value.status !== 'running');
+  assert.equal(done.status, 'done');
+  assert.equal(done.git.head, null);
+});
+
+test('只读目录上限为 120，文件默认 150 行且仍能显式读取 1000 行', async t => {
+  const { repo, call } = fixture(t);
+  for (let i = 0; i < 125; i++) fs.writeFileSync(path.join(repo, `file-${i}.txt`), 'fixture\n');
+  fs.writeFileSync(path.join(repo, 'pages.txt'), Array.from({ length: 1001 }, (_, i) => `line-${i + 1}`).join('\n'));
+  const tree = await call('repo_list', { project: 'demo' });
+  assert.equal(tree.entries.length, 120);
+  assert.equal(tree.truncated, true);
+  const page = await call('file_read', { project: 'demo', path: 'pages.txt' });
+  assert.equal(page.lines.length, 150);
+  assert.equal(page.total_lines, 1001);
+  const large = await call('file_read', { project: 'demo', path: 'pages.txt', offset: 2, limit: 1000 });
+  assert.equal(large.lines.length, 1000);
+  assert.equal(large.lines.at(-1).line, 1001);
+  await assert.rejects(() => call('file_read', { project: 'demo', path: 'pages.txt', limit: 1001 }));
+});
+
+test('成功查询只附脱敏的最后模型消息，持久化后可重读并压缩两段 Git diff', async t => {
+  const { root, repo, workbench, config, state, notices } = fixture(t);
+  const script = path.join(root, 'message-output.mjs');
+  const staged = Array.from({ length: 45 }, (_, i) => `staged ${i} ${'foo '.repeat(35)}`).join('\n') + '\n';
+  const delta = Array.from({ length: 42 }, (_, i) => `delta ${i} ${'bar '.repeat(35)}`).join('\n') + '\n';
+  const message = `最终回复\n${fakeKey}\n${'😀'.repeat(2400)}`;
+  fs.writeFileSync(path.join(repo, 'a\tb.txt'), staged);
+  git(repo, 'add', 'a\tb.txt');
+  fs.writeFileSync(path.join(repo, 'a\tb.txt'), staged + delta);
+  fs.writeFileSync(path.join(repo, '.env'), 'DUMMY=private-fixture\n');
+  fs.writeFileSync(script, `
+    const log = (type, text) => console.log(JSON.stringify({type:'item.completed',item:{type,text}}));
+    log('agent_message', '早期模型回复');
+    log('agent_message', ${JSON.stringify(message)});
+    log('command_execution', '无关工具事件');
+  `);
+  const agent = createAgent({ ...config, engines: { mock: { type: 'command', command: process.execPath, args: [script] } } }, { workbench });
+  t.after(() => agent.close());
+  const job = await agent.call('coder_start', { project: 'demo', engine: 'mock', task: 'fixture' });
+  const done = await eventually(() => agent.call('coder_check', { job_id: job.job_id }), value => value.status !== 'running');
+  assert.equal(done.status, 'done');
+  assert.ok(!Object.hasOwn(done, 'stdout') && !Object.hasOwn(done, 'stderr'));
+  assert.match(done.last_message, /^最终回复\n\[已隐藏疑似密钥行\]\n😀+…\[已截断\]$/u);
+  assert.ok(done.last_message.length <= 4000);
+  assert.ok(!done.last_message.includes(fakeKey));
+  assert.equal(JSON.parse(fs.readFileSync(state, 'utf8'))[0].last_message, done.last_message);
+  assert.ok(!fs.readFileSync(state, 'utf8').includes(fakeKey));
+  assert.ok(done.git.staged_diff.length + done.git.unstaged_diff.length <= 4000);
+  assert.match(done.git.staged_diff, /已截断/);
+  assert.match(done.git.unstaged_diff, /已截断/);
+  assert.deepEqual(done.git.diff_stat, {
+    files_changed: 1, insertions: 87, deletions: 0,
+    files: [{ path: 'a\tb.txt', insertions: 87, deletions: 0 }], truncated: false,
+  });
+  const full = await agent.call('git_inspect', { project: 'demo', path: 'a\tb.txt', max_diff_chars: 20_000 });
+  assert.match(full.unstaged_diff, /delta 41/);
+  assert.match(full.staged_diff, /staged 44/);
+  assert.deepEqual(notices, ['\x07mini-mcp 任务已完成，可回 Gemini 查结果']);
+});
+
+test('失败和超时默认返回 15 行脱敏尾部，显式 0 禁用日志，终端各响铃一次', async t => {
+  const { call, notices } = fixture(t, { timeoutMs: 700 });
+  for (const [task, status] of [['fail', 'failed'], ['expire', 'timeout']]) {
+    const job = await call('coder_start', { project: 'demo', engine: 'mock', task });
+    const args = { job_id: job.job_id, include_diff: false };
+    const running = await call('coder_check', args);
+    assert.ok(!Object.hasOwn(running, 'stdout'));
+    const done = await eventually(() => call('coder_check', args), value => value.status !== 'running');
+    assert.equal(done.status, status);
+    const stdout = done.stdout.split('\n');
+    const stderr = done.stderr.split('\n');
+    assert.equal(stdout.length, 15);
+    assert.equal(stderr.length, 15);
+    assert.equal(stdout[0], 'out-6');
+    assert.equal(stdout.at(-1), 'out-20');
+    assert.equal(stderr.at(-1), '[已隐藏疑似密钥行]');
+    assert.ok(!done.stderr.includes(fakeKey));
+    const noTail = await call('coder_check', { ...args, tail_lines: 0 });
+    assert.ok(!Object.hasOwn(noTail, 'stdout') && !Object.hasOwn(noTail, 'stderr'));
+    const one = await call('coder_check', { ...args, tail_lines: 1 });
+    assert.equal(one.stdout, 'out-20');
+  }
+  assert.deepEqual(notices, Array(2).fill('\x07mini-mcp 任务失败，可回 Gemini 查结果'));
+});
+
+test('跨 JSONL 消息的私钥块不会从 last_message 旁路返回', async t => {
+  const { root, workbench, config, state } = fixture(t);
+  const script = path.join(root, 'private-message.mjs');
+  const body = 'fixture-private-continuation';
+  const begin = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+  fs.writeFileSync(script, `
+    for (const text of [${JSON.stringify(begin)}, ${JSON.stringify(body)}]) {
+      console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+    }
+  `);
+  const agent = createAgent({ ...config, engines: { mock: { type: 'command', command: process.execPath, args: [script] } } }, { workbench });
+  t.after(() => agent.close());
+  const job = await agent.call('coder_start', { project: 'demo', engine: 'mock', task: 'fixture' });
+  const done = await eventually(() => agent.call('coder_check', { job_id: job.job_id, include_diff: false }), value => value.status !== 'running');
+  assert.equal(done.last_message, '[已隐藏疑似密钥行]');
+  assert.ok(!fs.readFileSync(state, 'utf8').includes(body));
+});
+
+test('macOS 通知异步启动，只交付固定提示，启动错误不影响任务', { skip: process.platform !== 'darwin' }, async t => {
+  const { call } = fixture(t);
+  const originalSpawn = childProcess.spawn;
+  const sent = [];
+  const mocked = t.mock.method(childProcess, 'spawn', (command, args, options) => {
+    if (command !== '/usr/bin/osascript') return originalSpawn(command, args, options);
+    const invocation = { args, options, unref: false };
+    sent.push(invocation);
+    const child = new EventEmitter();
+    child.unref = () => { invocation.unref = true; };
+    queueMicrotask(() => child.emit('error', new Error('notification fixture')));
+    return child;
+  });
+  syncBuiltinESMExports();
+  const testContext = process.env.NODE_TEST_CONTEXT;
+  const nodeEnv = process.env.NODE_ENV;
+  try {
+    delete process.env.NODE_TEST_CONTEXT;
+    delete process.env.NODE_ENV;
+    const job = await call('coder_start', { project: 'demo', engine: 'mock', task: 'edit' });
+    const done = await eventually(() => call('coder_check', { job_id: job.job_id, include_diff: false }), value => value.status !== 'running');
+    assert.equal(done.status, 'done');
+    assert.deepEqual(sent, [{
+      args: ['-e', 'display notification "mini-mcp 任务已完成，可回 Gemini 查结果"'],
+      options: { stdio: 'ignore', detached: true },
+      unref: true,
+    }]);
+    process.env.NODE_ENV = 'test';
+    const second = await call('coder_start', { project: 'demo', engine: 'mock', task: 'edit' });
+    await eventually(() => call('coder_check', { job_id: second.job_id, include_diff: false }), value => value.status !== 'running');
+    assert.equal(sent.length, 1);
+  } finally {
+    if (testContext === undefined) delete process.env.NODE_TEST_CONTEXT;
+    else process.env.NODE_TEST_CONTEXT = testContext;
+    if (nodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = nodeEnv;
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('调用和回传字符分别触发提醒，按项目读取不清零，项目总览或空闲 20 分钟会重置', async t => {
+  const { repo, call } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  assert.equal((await call('repo_list')).context_hint, undefined);
+  for (let i = 0; i < 8; i++) {
+    assert.equal((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, undefined);
+  }
+  assert.match((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, /新开干净对话/);
+  assert.equal((await call('repo_list')).context_hint, undefined);
+  await call('repo_list', { project: 'demo', depth: 0 });
+  fs.writeFileSync(path.join(repo, 'long.txt'), '普通内容'.repeat(11000));
+  assert.match((await call('file_read', { project: 'demo', path: 'long.txt' })).context_hint, /新开干净对话/);
+  now += 20 * 60_000 - 1;
+  assert.match((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, /新开干净对话/);
+  now += 20 * 60_000 + 1;
+  assert.equal((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, undefined);
+});
+
+test('只提示根目录中可以安全读取的项目地图，依次尝试两个文件名', async t => {
+  const { root, repo, call } = fixture(t);
+  const external = path.join(root, 'outside-map.txt');
+  const first = path.join(repo, 'PROJECT_MAP.md');
+  const fallback = path.join(repo, '项目活地图.md');
+  fs.writeFileSync(external, 'outside fixture');
+  fs.symlinkSync(external, first);
+  assert.equal((await call('repo_list', { project: 'demo' })).map_file, undefined);
+  fs.writeFileSync(fallback, '# 安全地图');
+  assert.equal((await call('repo_list', { project: 'demo' })).map_file, '项目活地图.md');
+  fs.unlinkSync(first);
+  fs.writeFileSync(first, fakeKey);
+  assert.equal((await call('repo_list', { project: 'demo' })).map_file, '项目活地图.md');
+  fs.writeFileSync(first, '# 首选地图');
+  assert.equal((await call('repo_list', { project: 'demo', depth: 0 })).map_file, 'PROJECT_MAP.md');
+  assert.equal((await call('git_inspect', { project: 'demo' })).map_file, undefined);
+});
+
+test('两项任务完成后提醒换对话，跨重置保留最近三条脱敏项目摘要', async t => {
+  const { root, workbench, config, state } = fixture(t);
+  const script = path.join(root, 'recent-job.mjs');
+  const childMessage = `已测试\n${fakeKey}\n${'🙂'.repeat(200)}`;
+  fs.writeFileSync(script, `
+    import { setTimeout as delay } from 'node:timers/promises';
+    for await (const _ of process.stdin) {}
+    await delay(100);
+    console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(mockSession)}}));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:${JSON.stringify(childMessage)}}}));
+  `);
+  const settings = { ...config, engines: { mock: { type: 'command', command: process.execPath, args: [script] } } };
+  const agent = createAgent(settings, { workbench });
+  t.after(() => agent.close());
+  const call = (name, args) => agent.call(name, args);
+  const pathArg = { project: 'demo' };
+  const begin = i => call('coder_start', { ...pathArg, engine: 'mock', task: `任务 ${i}\n${'🙂'.repeat(90)}\n不可落盘-超出摘要的内部细节` });
+  const done = job => eventually(
+    () => JSON.parse(fs.readFileSync(state, 'utf8')).find(row => row.job_id === job.job_id),
+    row => row?.status === 'done',
+  );
+
+  await call('repo_list');
+  const first = await begin(1);
+  assert.deepEqual((await call('repo_list', pathArg)).recent_jobs, []);
+  await done(first);
+  assert.equal((await call('repo_list', pathArg)).context_hint, undefined);
+  const second = await begin(2);
+  await done(second);
+  assert.match((await call('git_inspect', pathArg)).context_hint, /新开干净对话/);
+
+  const third = await begin(3);
+  assert.equal((await call('repo_list')).context_hint, undefined);
+  await done(third);
+  const fourth = await begin(4);
+  await done(fourth);
+  const result = await call('repo_list', pathArg);
+  assert.equal(result.context_hint, undefined);
+  assert.deepEqual(result.recent_jobs.map(row => row.job_id), [fourth.job_id, third.job_id, second.job_id]);
+  const [summary] = result.recent_jobs;
+  assert.deepEqual(Object.keys(summary).sort(), ['finished_at', 'job_id', 'last_message', 'resume_id', 'status', 'task']);
+  assert.equal(summary.status, 'done');
+  assert.equal(summary.resume_id, mockSession);
+  assert.ok(summary.task.length <= 120 && summary.last_message.length <= 300);
+  assert.match(summary.task, /^任务 4\n🙂+…\[已截断\]$/u);
+  assert.match(summary.last_message, /^已测试\n\[已隐藏疑似密钥行\]\n🙂+…\[已截断\]$/u);
+  assert.ok(Number.isFinite(Date.parse(summary.finished_at)));
+  assert.deepEqual((await call('repo_list', { project: 'readonly' })).recent_jobs, []);
+  assert.deepEqual((await call('git_inspect', { project: 'other' })).recent_jobs, []);
+
+  const stored = fs.readFileSync(state, 'utf8');
+  assert.ok(!stored.includes(fakeKey));
+  assert.ok(!stored.includes('不可落盘-超出摘要的内部细节'));
+  const restarted = createAgent(settings, { workbench });
+  t.after(() => restarted.close());
+  assert.deepEqual((await restarted.call('git_inspect', pathArg)).recent_jobs, result.recent_jobs);
+});

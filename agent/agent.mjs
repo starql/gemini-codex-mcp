@@ -1,0 +1,1207 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
+import { pathToFileURL } from 'node:url';
+
+const byteLimit = 200 * 1024;
+const gitOutputLimit = 16 * 1024 * 1024;
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const defaultWorkbench = () => path.resolve(process.env.AI_WORKBENCH_DIR || path.join(os.homedir(), '.ai-workbench'));
+const within = (root, target) => {
+  const relative = path.relative(root, target);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+};
+
+function plainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function boundedInt(value, fallback, max, minimum = 1) {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < minimum || value > max) {
+    throw new Error(`参数需要是 ${minimum} 至 ${max} 的整数。`);
+  }
+  return value;
+}
+
+function utf8(data) {
+  if (data.includes(0)) throw new Error('文件为二进制或非 UTF-8 文本。');
+  try {
+    return decoder.decode(data);
+  } catch {
+    throw new Error('文件为二进制或非 UTF-8 文本。');
+  }
+}
+
+function git(project, args, { timeout = 5_000, missing = false } = {}) {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_') && !['GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT'].includes(key)) delete env[key];
+  }
+  const result = spawnSync('git', [
+    '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'color.ui=never',
+    '-c', 'core.quotePath=true', '-c', 'core.hooksPath=/dev/null', ...args,
+  ], { cwd: project.root, env, timeout, maxBuffer: gitOutputLimit });
+  if (result.error) throw new Error(`Git 读取失败（${result.error.code ?? '系统错误'}）。`);
+  if (missing && result.status === 1) return null;
+  if (result.status !== 0) throw new Error(`Git ${args[0]} 执行失败。`);
+  return result.stdout;
+}
+
+function nullFields(buffer) {
+  // Git 使用 NUL 分隔路径，文件名本身可以带换行。
+  return decoder.decode(buffer).split('\0').filter(Boolean);
+}
+
+function textFile(actual) {
+  const descriptor = fs.openSync(actual, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile()) throw new Error('仅允许读取普通文件。');
+    if (stat.size > byteLimit) throw new Error('文件超过 200 KB。');
+    const bytes = Buffer.alloc(stat.size + 1);
+    const read = fs.readSync(descriptor, bytes, 0, bytes.length, 0);
+    if (read > stat.size) throw new Error('文件读取期间发生变化，请重试。');
+    return utf8(bytes.subarray(0, read));
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+function truncate(text, limit) {
+  if (text.length <= limit) return text;
+  const end = /[\uD800-\uDBFF]/.test(text[limit - 1]) ? limit - 1 : limit;
+  return text.slice(0, end) + `\n[已截断，原长度 ${text.length} 字符]`;
+}
+
+function shorten(text, limit) {
+  if (text.length <= limit) return text;
+  const marker = '…[已截断]';
+  if (limit <= marker.length) return marker.slice(0, limit);
+  const end = limit - marker.length;
+  const safeEnd = /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
+  return text.slice(0, safeEnd) + marker;
+}
+
+const stripColor = text => text.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
+
+function createReadTools(config, rules) {
+  const patternKeys = ['ignoreDirs', 'blockedFilenames', 'blockedFilenamePrefixes', 'blockedExtensions', 'skipFilenames', 'skipExtensions'];
+  for (const key of patternKeys) {
+    if (!Array.isArray(rules[key]) || rules[key].some(item => typeof item !== 'string')) {
+      throw new Error('公共脱敏规则格式无效。');
+    }
+  }
+  if (!plainObject(rules.secretPatterns) || !Object.keys(rules.secretPatterns).length) {
+    throw new Error('公共脱敏规则缺少密钥匹配项。');
+  }
+  const lists = Object.fromEntries(patternKeys.map(key => [key, rules[key].map(item => item.toLowerCase())]));
+  const patterns = Object.entries(rules.secretPatterns).map(([name, expression]) => [name, new RegExp(expression, 'gm')]);
+  const projects = Object.entries(config.projects).map(([alias, settings]) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(alias) || !plainObject(settings)
+      || typeof settings.path !== 'string' || !settings.path || !path.isAbsolute(settings.path)
+      || (settings.allowCoder !== undefined && typeof settings.allowCoder !== 'boolean')) {
+      throw new Error('项目白名单配置无效，项目路径必须为绝对路径。');
+    }
+    return [alias, { alias, configuredPath: settings.path, allowCoder: settings.allowCoder === true }];
+  });
+  const projectMap = new Map(projects);
+
+  function secretHits(text, fragment = false) {
+    const hits = [];
+    for (const [name, regex] of patterns) {
+      for (const match of text.matchAll(regex)) {
+        // 窗口尾的哨兵不能替后续真实字符决定词边界，交给下一次重叠扫描。
+        if (fragment && regex.source.endsWith('\\b') && match.index + match[0].length === text.length - 1) continue;
+        const start = text.slice(0, match.index).split('\n').length;
+        const end = start + (match[0].match(/\n/g)?.length ?? 0);
+        hits.push({ name, start, end });
+        if (hits.length === 20) return hits;
+      }
+    }
+    return hits;
+  }
+
+  function assertSafe(text) {
+    const first = secretHits(text)[0];
+    if (first) throw new Error(`疑似密钥已拦截（${first.name}，第 ${first.start} 行）。`);
+  }
+
+  function redactLogs(text) {
+    const lines = text.split('\n');
+    const hidden = new Set();
+    const mark = hits => {
+      for (const { start, end } of hits) for (let i = start - 1; i < end; i++) hidden.add(i);
+    };
+    // 逐行补扫，避免命中数量上限影响长日志中的后续行。
+    const blockStart = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+    const blockEnd = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+    let insidePrivateBlock = false;
+    mark(secretHits(text));
+    for (const [index, line] of lines.entries()) {
+      const decoded = line.replace(/\\(["'])/g, '$1').replace(/\\[nr]/g, '\n');
+      if (blockStart.test(decoded)) insidePrivateBlock = true;
+      if (insidePrivateBlock || secretHits(line).length || secretHits(decoded).length) hidden.add(index);
+      if (blockEnd.test(decoded)) insidePrivateBlock = false;
+    }
+    return {
+      text: lines.map((line, index) => hidden.has(index) ? '[已隐藏疑似密钥行]' : line).join('\n'),
+      count: hidden.size,
+    };
+  }
+
+  function getProject(alias) {
+    const settings = projectMap.get(alias);
+    if (!settings) throw new Error('该项目不在本机白名单中。');
+    let root;
+    try {
+      root = fs.realpathSync(settings.configuredPath);
+      if (!fs.statSync(root).isDirectory()) throw new Error();
+    } catch {
+      throw new Error('白名单项目目录不可读或不存在。');
+    }
+    // 将白名单路径在守护进程生存期内固定，避免符号链接被换向。
+    settings.root ??= root;
+    if (settings.root !== root) throw new Error('白名单项目的真实路径已改变，请检查配置并重启。');
+    return { alias, root, allowCoder: settings.allowCoder };
+  }
+
+  function pathAllowed(relative) {
+    const parts = relative.toLowerCase().split(path.sep).filter(Boolean);
+    const file = parts.at(-1) ?? '';
+    const ext = path.extname(file);
+    return !parts.some(part => lists.ignoreDirs.includes(part)
+      || lists.blockedFilenames.includes(part)
+      || lists.blockedFilenamePrefixes.some(prefix => part.startsWith(prefix))
+      || lists.blockedExtensions.includes(path.extname(part)))
+      && !lists.skipFilenames.includes(file) && !lists.skipExtensions.includes(ext);
+  }
+
+  function access(project, input = '.', { deleted = false } = {}) {
+    if (typeof input !== 'string' || !input || input.includes('\0') || path.isAbsolute(input)
+      || input.split(path.sep).includes('..')) throw new Error('拒绝越界路径。');
+    const logical = path.resolve(project.root, input);
+    const relative = path.relative(project.root, logical);
+    if (!within(project.root, logical)) throw new Error('拒绝越界路径。');
+    if (!pathAllowed(relative) || !pathAllowed(input)) throw new Error('该路径命中敏感或忽略规则。');
+    assertSafe(relative);
+    let real;
+    try {
+      real = fs.realpathSync(logical);
+    } catch (error) {
+      if (!deleted || error.code !== 'ENOENT') throw new Error('无法读取项目路径。');
+      // 删除项也沿现存父路径检查，避免已换向的父级绕过边界。
+      let parent = path.dirname(logical);
+      for (;;) {
+        try {
+          real = path.join(fs.realpathSync(parent), path.relative(parent, logical));
+          break;
+        } catch (parentError) {
+          if (parentError.code !== 'ENOENT' || parent === project.root) throw new Error('无法检查删除路径。');
+          parent = path.dirname(parent);
+        }
+      }
+      if (within(project.root, real) && pathAllowed(path.relative(project.root, real))) {
+        assertSafe(path.relative(project.root, real));
+        return { relative, logical, real, missing: true };
+      }
+    }
+    if (!within(project.root, real)) throw new Error('拒绝指向项目外的路径。');
+    if (!pathAllowed(path.relative(project.root, real))) throw new Error('真实路径命中敏感或忽略规则。');
+    assertSafe(path.relative(project.root, real));
+    return { relative, logical, real, stat: fs.statSync(real) };
+  }
+
+  function* walk(project, start, depth, seen = new Set()) {
+    if (!start.stat.isDirectory()) {
+      yield start;
+      return;
+    }
+    if (seen.has(start.real)) return;
+    seen.add(start.real);
+    if (depth === 0) return;
+    const dir = fs.opendirSync(start.real);
+    try {
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        let child;
+        try {
+          child = access(project, path.join(start.relative, entry.name));
+          if (child.stat.isDirectory() && entry.isSymbolicLink()) continue;
+          if (!child.stat.isDirectory() && !child.stat.isFile()) continue;
+          if (child.stat.isFile()) {
+            if (child.stat.size > byteLimit) continue;
+            child.content = textFile(child.real);
+          }
+        } catch {
+          continue;
+        }
+        yield child;
+        if (child.stat.isDirectory()) yield* walk(project, child, depth - 1, seen);
+      }
+    } finally {
+      dir.closeSync();
+    }
+  }
+
+  function mapFile(project) {
+    for (const name of ['PROJECT_MAP.md', '项目活地图.md']) {
+      try {
+        const entry = access(project, name);
+        if (!entry.stat.isFile()) continue;
+        assertSafe(textFile(entry.real));
+        return name;
+      } catch {
+        // 项目地图可选，忽略不存在或不能安全读取的文件。
+      }
+    }
+  }
+
+  function repoList({ project, path: scope, depth } = {}) {
+    if (project === undefined) {
+      const engines = Object.keys(config.engines ?? { codex: {} });
+      return { projects: projects.map(([alias, settings]) => {
+        let exists = false;
+        try { getProject(alias); exists = true; } catch {}
+        return { alias, exists, allowCoder: settings.allowCoder, engines: settings.allowCoder ? engines : [] };
+      }) };
+    }
+    const selected = getProject(project);
+    const start = access(selected, scope);
+    const entries = [];
+    let truncated = false;
+    for (const entry of walk(selected, start, boundedInt(depth, 2, 4, 0))) {
+      if (entries.length >= 120) { truncated = true; break; }
+      if (entry.stat.isFile() && entry.content === undefined) textFile(entry.real);
+      entries.push({ path: entry.relative, type: entry.stat.isDirectory() ? 'directory' : 'file' });
+    }
+    const map = mapFile(selected);
+    return { project, path: start.relative || '.', entries, truncated, ...(map ? { map_file: map } : {}) };
+  }
+
+  function fileRead({ project, path: scope, offset, limit } = {}) {
+    if (scope === undefined) throw new Error('请提供文件路径。');
+    const entry = access(getProject(project), scope);
+    if (!entry.stat.isFile()) throw new Error('仅允许读取普通文件。');
+    const content = textFile(entry.real);
+    assertSafe(content);
+    const lines = content ? content.split(/\r?\n/) : [];
+    if (content.endsWith('\n')) lines.pop();
+    const start = boundedInt(offset, 1, Number.MAX_SAFE_INTEGER);
+    const page = lines.slice(start - 1, start - 1 + boundedInt(limit, 150, 1000));
+    return {
+      project, path: entry.relative, offset: start, total_lines: lines.length,
+      lines: page.map((text, index) => ({ line: start + index, text })),
+    };
+  }
+
+  function globRegex(glob) {
+    if (glob === undefined) return null;
+    if (typeof glob !== 'string' || !glob || glob.length > 200) throw new Error('glob 格式无效。');
+    const escaped = glob.match(/\*\*\/|\*\*|\*|\?|[^*?]+/g).map(token => {
+      if (token === '**/') return '(?:.*/)?';
+      if (token === '**') return '.*';
+      if (token === '*') return '[^/]*';
+      if (token === '?') return '[^/]';
+      return token.replace(/[.*+?^\${}()|[\]\\]/g, '\\$&');
+    }).join('');
+    return new RegExp('^' + escaped + '$');
+  }
+
+  async function codeSearch({ project, path: scope, pattern, glob, ignore_case = false } = {}) {
+    if (typeof pattern !== 'string' || !pattern || pattern.length > 512 || typeof ignore_case !== 'boolean') {
+      throw new Error('需要长度不超过 512 字符的正则表达式。');
+    }
+    const flags = ignore_case ? 'i' : '';
+    try { new RegExp(pattern, flags); } catch { throw new Error('检索正则格式无效。'); }
+    const filter = globRegex(glob);
+    const selected = getProject(project);
+    const start = access(selected, scope);
+    const files = [];
+    let total = 0;
+    let truncated = false;
+    for (const entry of walk(selected, start, 64)) {
+      if (!entry.stat.isFile() || (filter && !filter.test(glob.includes('/') ? entry.relative : path.basename(entry.relative)))) continue;
+      const text = entry.content ?? textFile(entry.real);
+      total += Buffer.byteLength(text);
+      if (total > 8 * 1024 * 1024 || files.length >= 2_000) { truncated = true; break; }
+      const safe = redactLogs(text);
+      files.push([entry.relative, safe.text]);
+    }
+    const result = await new Promise((resolve, reject) => {
+      const job = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        const { files, pattern, flags } = workerData;
+        const matcher = new RegExp(pattern, flags);
+        const matches = [];
+        search: for (const [path, text] of files) {
+          for (const [index, line] of text.split(/\\r?\\n/).entries()) {
+            if (line === '[已隐藏疑似密钥行]' || !matcher.test(line)) continue;
+            matches.push({ path, line: index + 1, text: line });
+            if (matches.length > 80) break search;
+          }
+        }
+        parentPort.postMessage(matches);
+      `, { eval: true, workerData: { files, pattern, flags } });
+      const timer = setTimeout(() => {
+        void job.terminate();
+        reject(new Error('检索正则执行超时，请缩小范围或简化表达式。'));
+      }, 2_000);
+      job.once('message', value => { clearTimeout(timer); resolve(value); });
+      job.once('error', () => { clearTimeout(timer); reject(new Error('检索任务失败。')); });
+      job.once('exit', code => {
+        clearTimeout(timer);
+        if (code !== 0) reject(new Error('检索任务已停止。'));
+      });
+    });
+    return { project, matches: result.slice(0, 80).map(item => ({ ...item, text: truncate(item.text, 4_000) })), truncated: truncated || result.length > 80 };
+  }
+
+  function gitInspect({ project, path: scope, include_diff = true, max_diff_chars, log_n } = {}, { compact = false } = {}) {
+    const selected = getProject(project);
+    const relative = access(selected, scope, { deleted: true }).relative;
+    const selectedPaths = relative ? [relative] : [];
+    const output = args => utf8(git(selected, args));
+    const top = output(['rev-parse', '--show-toplevel']).replace(/\n$/, '');
+    if (fs.realpathSync(top) !== selected.root) throw new Error('项目白名单目录必须是 Git 仓库根目录。');
+    const opt = (args, fallback) => {
+      try { return output(args).trim(); } catch { return fallback; }
+    };
+    const branch = opt(['symbolic-ref', '--quiet', '--short', 'HEAD'], 'detached');
+    const head = opt(['rev-parse', '--short', 'HEAD'], null);
+    const logCount = boundedInt(log_n, 5, 20, 0);
+    const limit = boundedInt(max_diff_chars, 12_000, 60_000);
+    if (typeof include_diff !== 'boolean') throw new Error('include_diff 必须为布尔值。');
+    const gitDiffOptions = ['--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
+      '--no-relative', '--ignore-submodules=all', '--word-diff=none'];
+    const cache = new Map();
+    function safeBlob(id) {
+      if (/^0+$/.test(id)) return true;
+      if (!cache.has(id)) {
+        let accepted = false;
+        try {
+          const size = Number(output(['cat-file', '-s', id]).trim());
+          if (Number.isSafeInteger(size) && size <= byteLimit) {
+            output(['cat-file', 'blob', id]);
+            accepted = true;
+          }
+        } catch {}
+        cache.set(id, accepted);
+      }
+      return cache.get(id);
+    }
+    function safePath(name) {
+      try {
+        const entry = access(selected, name, { deleted: true });
+        if (entry.missing) return true;
+        if (!entry.stat.isFile() || fs.lstatSync(entry.logical).isSymbolicLink()) return false;
+        textFile(entry.real);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    const excluded = new Set();
+    const collect = staged => {
+      const args = ['diff', ...(staged ? ['--cached'] : []), ...gitDiffOptions];
+      const records = nullFields(git(selected, [...args, '--raw', '--no-abbrev', '-z', '--', ...selectedPaths]));
+      const names = [];
+      for (let index = 0; index < records.length; index += 2) {
+        const [oldType, newType, oldId, newId] = records[index].slice(1).split(' ');
+        const name = records[index + 1];
+        if (!['000000', '100644', '100755'].includes(oldType) || !['000000', '100644', '100755'].includes(newType)
+          || !safePath(name) || !safeBlob(oldId) || !safeBlob(newId)) {
+          excluded.add(name);
+          continue;
+        }
+        names.push(name);
+      }
+      return { args, names };
+    };
+    const unstaged = collect(false);
+    const staged = collect(true);
+    const records = nullFields(git(selected, [
+      'status', '--short', '--branch', '-z', '--no-renames', '--untracked-files=all', '--', ...selectedPaths,
+    ]));
+    const status = [];
+    const changed = [];
+    for (const line of records) {
+      if (line.startsWith('## ')) { status.push(line); continue; }
+      const name = line.slice(3);
+      if (!excluded.has(name) && safePath(name)) {
+        status.push(line.slice(0, 3) + (/^[A-Za-z0-9._/-]+$/.test(name) ? name : JSON.stringify(name)));
+        changed.push(name);
+      }
+    }
+    // 分批使用字面路径，并且在截断之前检查所有差异。
+    function diff({ args, names }, flags = ['--patch']) {
+      if (!include_diff || !names.length) return Buffer.alloc(0);
+      const segments = [];
+      let batch = [];
+      let size = 0;
+      for (const name of names) {
+        const bytes = Buffer.byteLength(name) + 1;
+        if (size + bytes > 32_768 && batch.length) {
+          segments.push(git(selected, [...args, ...flags, '--', ...batch]));
+          batch = [];
+          size = 0;
+        }
+        batch.push(name);
+        size += bytes;
+      }
+      if (batch.length) segments.push(git(selected, [...args, ...flags, '--', ...batch]));
+      return Buffer.concat(segments);
+    }
+
+    function diffStat() {
+      const byPath = new Map();
+      let insertions = 0;
+      let deletions = 0;
+      for (const section of [unstaged, staged]) {
+        const paths = new Set(section.names);
+        for (const record of nullFields(diff(section, ['--numstat', '-z']))) {
+          const match = /^(\d+)\t(\d+)\t([\s\S]+)$/.exec(record);
+          if (!match || !paths.has(match[3])) continue;
+          const [, added, removed, file] = match;
+          const row = byPath.get(file) ?? { path: file, insertions: 0, deletions: 0 };
+          row.insertions += Number(added);
+          row.deletions += Number(removed);
+          insertions += Number(added);
+          deletions += Number(removed);
+          byPath.set(file, row);
+        }
+      }
+      return {
+        files_changed: byPath.size, insertions, deletions,
+        files: [...byPath.values()].slice(0, 50), truncated: byPath.size > 50,
+      };
+    }
+
+    const log = head && logCount
+      ? output(['log', '--no-decorate', '--format=%h %s', '-n', String(logCount), '--', ...selectedPaths]).trim() : '';
+    const current = utf8(diff(unstaged));
+    const index = utf8(diff(staged));
+    const summary = status.join('\n');
+    for (const [label, text] of [
+      ['分支', branch], ['Git 状态', summary], ['提交记录', log],
+      ['未暂存差异', current.replace(/^[+-]/gm, '')], ['已暂存差异', index.replace(/^[+-]/gm, '')],
+      ['未暂存差异', current], ['已暂存差异', index],
+    ]) {
+      try { assertSafe(text); } catch (error) { throw new Error(`${label}${error.message}`); }
+    }
+    const result = { project, branch, head, status: summary, log, changed_files: changed };
+    if (!include_diff) return result;
+    if (!compact) return { ...result, unstaged_diff: truncate(current, limit), staged_diff: truncate(index, limit) };
+    // 自动随任务返回时，暂存和未暂存补丁共用一份字符预算。
+    const currentLimit = Math.max(Math.floor(limit / 2), limit - index.length);
+    const unstagedDiff = shorten(current, currentLimit);
+    return {
+      ...result, unstaged_diff: unstagedDiff, staged_diff: shorten(index, limit - unstagedDiff.length),
+      diff_stat: diffStat(),
+    };
+  }
+
+  return { repoList, fileRead, codeSearch, gitInspect, getProject, assertSafe, redactLogs, secretHits };
+}
+
+const CONTEXT_IDLE_MS = 20 * 60_000;
+const CONTEXT_HINT = '本会话累计调用或回传较多，建议当前步骤完成后新开干净对话以节省额度。';
+
+export function createAgent(config, { workbench = defaultWorkbench(), rules } = {}) {
+  if (!plainObject(config) || !plainObject(config.projects)) throw new Error('缺少项目白名单配置。');
+  try {
+    rules ??= JSON.parse(fs.readFileSync(path.join(workbench, 'rules', 'sensitive.json'), 'utf8'));
+  } catch {
+    throw new Error('无法读取公共脱敏规则 rules/sensitive.json。');
+  }
+  const read = createReadTools(config, rules);
+  const coder = createCoder({
+    config, workbench, getProject: read.getProject, gitInspect: read.gitInspect, git,
+    assertSafe: read.assertSafe, redactLogs: read.redactLogs, secretHits: read.secretHits,
+  });
+  const methods = new Map([
+    ['repo_list', read.repoList], ['file_read', read.fileRead], ['code_search', read.codeSearch],
+    ['git_inspect', read.gitInspect], ['coder_start', coder.start], ['coder_check', coder.check],
+    ['coder_stop', coder.stop],
+  ]);
+  let context;
+  return {
+    async call(name, args = {}) {
+      const method = methods.get(name);
+      if (!method) throw new Error('未知工具。');
+      if (!plainObject(args)) throw new Error('工具参数必须为对象。');
+      const now = Date.now();
+      const listsProjects = name === 'repo_list' && args.project === undefined;
+      if (!context || listsProjects || now - context.lastCall >= CONTEXT_IDLE_MS) {
+        context = { lastCall: now, calls: 0, returnedChars: 0, completedJobs: 0 };
+      }
+      const session = context;
+      session.lastCall = now;
+      session.calls += 1;
+      try {
+        const result = name === 'coder_start'
+          ? await coder.start(args, () => { session.completedJobs += 1; })
+          : await method(args);
+        if ((name === 'repo_list' || name === 'git_inspect') && args.project !== undefined) {
+          result.recent_jobs = coder.recentJobs(read.getProject(args.project));
+        }
+        const chars = JSON.stringify(result).length;
+        session.returnedChars += chars;
+        if (session.calls >= 10 || session.returnedChars >= 40_000 || session.completedJobs >= 2) {
+          result.context_hint = CONTEXT_HINT;
+          session.returnedChars += JSON.stringify(result).length - chars;
+        }
+        return result;
+      } catch (error) {
+        if (error.code && typeof error.code === 'string') throw new Error('本机文件或 Git 操作失败。');
+        try { read.assertSafe(error.message); } catch { throw new Error('本机错误包含敏感信息，详情已隐藏。'); }
+        throw error;
+      }
+    },
+    close: coder.close,
+  };
+}
+
+function instanceLock(workbench) {
+  const folder = path.join(workbench, 'run');
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const lock = path.join(folder, 'mini-mcp.lock');
+  const owner = `${process.pid} ${randomUUID()}\n`;
+  try {
+    fs.writeFileSync(lock, owner, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const reaping = lock + '.reap';
+    try { fs.mkdirSync(reaping, { mode: 0o700 }); }
+    catch { throw new Error('实例锁正在检查，请稍后再启动。'); }
+    try {
+      const old = fs.readFileSync(lock, 'utf8');
+      const pid = Number(old.trim().split(' ')[0]);
+      if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('已有实例锁，请在确认守护进程已停止后检查锁文件。');
+      try {
+        process.kill(pid, 0);
+        throw new Error('另一个 mini-mcp Agent 正在运行。');
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+      if (fs.readFileSync(lock, 'utf8') !== old) throw new Error('实例锁已变化，请重新启动。');
+      fs.unlinkSync(lock);
+      fs.writeFileSync(lock, owner, { flag: 'wx', mode: 0o600 });
+    } finally {
+      fs.rmdirSync(reaping);
+    }
+  }
+  return () => {
+    try {
+      if (fs.readFileSync(lock, 'utf8') === owner) fs.unlinkSync(lock);
+    } catch {}
+  };
+}
+
+function connect(config, agent, endpoint) {
+  const url = new URL(endpoint.href);
+  url.searchParams.set('key', config.agentKey);
+  let socket;
+  let retry;
+  let watchdog;
+  let heartbeat;
+  let closed = false;
+  let failures = 0;
+  let activeCalls = 0;
+  function schedule() {
+    if (closed || retry) return;
+    const delay = Math.min(60_000, 1_000 * 2 ** Math.min(failures++, 6));
+    retry = setTimeout(() => { retry = undefined; open(); }, delay + Math.random() * 500);
+  }
+  function open() {
+    let connection;
+    try { connection = new WebSocket(url); } catch { schedule(); return; }
+    socket = connection;
+    let lastPong = Date.now();
+    let connectedAt;
+    const send = value => {
+      if (connection.readyState !== WebSocket.OPEN) return;
+      try { connection.send(JSON.stringify(value)); } catch {}
+    };
+    watchdog = setTimeout(() => {
+      if (connection.readyState !== WebSocket.OPEN) connection.close();
+    }, 15_000);
+    connection.addEventListener('open', () => {
+      clearTimeout(watchdog);
+      connectedAt = Date.now();
+      lastPong = connectedAt;
+      console.log('mini-mcp Agent 已连接。');
+      heartbeat = setInterval(() => {
+        if (Date.now() - lastPong >= 50_000) connection.close();
+        else send({ type: 'ping' });
+      }, 15_000);
+    });
+    connection.addEventListener('message', async event => {
+      if (typeof event.data !== 'string' || event.data.length > 256_000) return;
+      let request;
+      try { request = JSON.parse(event.data); } catch { return; }
+      if (!plainObject(request)) return;
+      if (request.type === 'pong') { lastPong = Date.now(); return; }
+      if (request.type === 'ping') { send({ type: 'pong' }); return; }
+      const { id, tool, args } = request;
+      if (typeof id !== 'string' || id.length > 100 || typeof tool !== 'string') return;
+      if (activeCalls >= 8) { send({ id, error: '本机 Agent 正忙，请稍后再试。' }); return; }
+      activeCalls++;
+      try {
+        send({ id, result: await agent.call(tool, args) });
+      } catch (error) {
+        send({ id, error: error.message });
+      } finally {
+        activeCalls--;
+      }
+    });
+    connection.addEventListener('error', () => {
+      // 原生错误对象可能带有完整反连 URL，不将它写入日志。
+    });
+    connection.addEventListener('close', event => {
+      clearTimeout(watchdog);
+      clearInterval(heartbeat);
+      if (connectedAt && Date.now() - connectedAt > 30_000) failures = 0;
+      if (!closed) console.error(`mini-mcp Agent 连接中断（关闭码 ${event.code}），将退避重连。`);
+      schedule();
+    });
+  }
+  open();
+  return () => {
+    closed = true;
+    clearTimeout(retry);
+    clearTimeout(watchdog);
+    clearInterval(heartbeat);
+    socket?.close();
+  };
+}
+
+const MAX_JOBS = 50;
+const MAX_TAIL = 200;
+const LOG_LINE_BYTES = 64 * 1024;
+const LOG_PARSE_BYTES = 256 * 1024;
+const LOG_SCAN_BLOCK = 32 * 1024;
+const LOG_TAIL_BYTES = 512 * 1024;
+const LOG_TRUNCATED = '[行过长已截断]';
+const KILL_GRACE_MS = 750;
+const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const CODER_HIDDEN_LINE = '[已隐藏疑似密钥行]';
+
+function notifyCompletion(status) {
+  if (status !== 'done' && status !== 'failed' && status !== 'timeout') return;
+  const result = status === 'done' ? '已完成' : '失败';
+  const message = `mini-mcp 任务${result}，可回 Gemini 查结果`;
+  console.log(`\x07${message}`);
+  if (process.platform !== 'darwin' || process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test') return;
+  try {
+    const notification = spawn('/usr/bin/osascript', ['-e', `display notification "${message}"`], {
+      stdio: 'ignore', detached: true,
+    });
+    notification.once('error', () => {});
+    notification.unref();
+  } catch {
+    // 系统通知失败不影响任务状态。
+  }
+}
+
+function coderEngines(config) {
+  return config.engines ?? { codex: { type: 'codex', command: 'codex' } };
+}
+
+function jobNumber(value, fallback, min, max, label) {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} 必须为 ${min} 到 ${max} 的整数。`);
+  }
+  return value;
+}
+
+function processGroupAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 2) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+function signalJob(child, signal) {
+  if (!child.pid) return;
+  try {
+    process.kill(-child.pid, signal);
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw new Error('无法终止任务进程组，请在本机检查。');
+  }
+}
+
+function engineInvocation(engine, project, resume) {
+  const command = engine.command ?? (engine.type === 'codex' ? 'codex' : null);
+  if (typeof command !== 'string' || !command || (command.includes('/') && !path.isAbsolute(command))) {
+    throw new Error('引擎二进制必须是 PATH 中的命令名或绝对路径。');
+  }
+  if (engine.type === 'codex') {
+    const args = ['exec', '--ignore-user-config', '-C', project.root, '-s', 'workspace-write',
+      '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=false', '--json'];
+    args.push(...(resume ? ['resume', resume, '-'] : ['-']));
+    return { command, args };
+  }
+  if (engine.type !== 'command' || !Array.isArray(engine.args ?? [])
+    || (engine.args ?? []).some(arg => typeof arg !== 'string')) {
+    throw new Error('引擎需配置为 codex 或本机 command 适配器。');
+  }
+  return { command, args: [...(engine.args ?? []), ...(resume ? [resume] : [])] };
+}
+
+function coderEnvironment() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_/.test(key) || /^(?:NODE_OPTIONS|AGENT_KEY|DEFAULT_DEVICE_TOKEN|OAUTH_PIN|MINI_MCP_.+)$/.test(key)) {
+      delete env[key];
+    }
+  }
+  env.GIT_OPTIONAL_LOCKS = '0';
+  env.LC_ALL = 'C';
+  return env;
+}
+
+function createCoder({ config, workbench, getProject, gitInspect, git, assertSafe, redactLogs, secretHits }) {
+  const engines = coderEngines(config);
+  const timeoutMs = jobNumber(config.timeoutMs, 600_000, 100, 86_400_000, 'timeoutMs');
+  const statePath = path.join(workbench, 'run', 'mini-mcp-jobs.json');
+  let saved = [];
+  try {
+    saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new Error('无法读取本机任务状态。');
+  }
+  if (!Array.isArray(saved)) throw new Error('本机任务状态格式无效。');
+  const jobs = new Map(saved.slice(-MAX_JOBS).map(job => [job.job_id, job]));
+  const finished = job => job.status !== 'running' && Number.isFinite(job.finished_at);
+  const persistedFinishedIds = () => new Set([...jobs.values()].filter(finished).map(job => job.job_id));
+  let persisted = persistedFinishedIds();
+  const running = new Map();
+  let saveTimer;
+  let closing = false;
+
+  function persist() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    const folder = path.dirname(statePath);
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const temporary = path.join(folder, `.mini-mcp-jobs-${randomUUID()}.tmp`);
+    try {
+      fs.writeFileSync(temporary, JSON.stringify([...jobs.values()]) + '\n', { flag: 'wx', mode: 0o600 });
+      fs.renameSync(temporary, statePath);
+      persisted = persistedFinishedIds();
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+  }
+
+  function scheduleSave() {
+    if (closing || saveTimer) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      try {
+        persist();
+      } catch {
+        console.error('mini-mcp 无法保存任务日志，请在本机检查状态目录。');
+      }
+    }, 500);
+    saveTimer.unref();
+  }
+
+  let recovered = false;
+  for (const job of jobs.values()) {
+    if (job.status !== 'running') continue;
+    job.status = 'failed';
+    job.finished_at = Date.now();
+    job.reason = '守护进程重启，任务执行已中断。';
+    recovered = true;
+  }
+  if (recovered) persist();
+
+  function requireJob(id) {
+    if (typeof id !== 'string' || !jobs.has(id)) throw new Error('任务不存在或已超出保留范围。');
+    return jobs.get(id);
+  }
+
+  function publicJob(job) {
+    return {
+      job_id: job.job_id, project: job.project, engine: job.engine, status: job.status,
+      started_at: new Date(job.started_at).toISOString(), base_head: job.base_head,
+    };
+  }
+
+  function recentJobs(project) {
+    return [...jobs.values()].reverse()
+      .filter(job => persisted.has(job.job_id) && job.project === project.alias && job.project_root === project.root)
+      .sort((a, b) => b.finished_at - a.finished_at)
+      .slice(0, 3)
+      .map(job => ({
+        job_id: job.job_id, status: job.status,
+        ...(job.resume_id ? { resume_id: job.resume_id } : {}),
+        task: job.task_summary ?? '',
+        last_message: shorten(redactLogs(stripColor(job.last_message ?? '')).text, 300),
+        finished_at: new Date(job.finished_at).toISOString(),
+      }));
+  }
+
+  function makeRoom() {
+    while (jobs.size >= MAX_JOBS) {
+      const inactive = [...jobs.values()].find(job => job.status !== 'running' && !processGroupAlive(job.pid));
+      if (!inactive) throw new Error('任务槽已满，请等待任务结束。');
+      jobs.delete(inactive.job_id);
+    }
+  }
+
+  function logStream(stream, job, key, parseEvents) {
+    const rows = job[key];
+    let retainedBytes = 0;
+    let prefix = Buffer.alloc(LOG_PARSE_BYTES);
+    let prefixBytes = 0;
+    let overlap = '';
+    let segment = '';
+    let overflow = false;
+    let hidden = false;
+    let privateBlock = false;
+    let continuedPrivateBlock = false;
+    stream.setEncoding('utf8');
+
+    const unescapeJson = text => text.replace(/\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})/g, escape => JSON.parse('"' + escape + '"'));
+
+    function scan(text, fragment) {
+      const plain = stripColor(text);
+      const decoded = unescapeJson(plain);
+      if (secretHits(plain, fragment).length || secretHits(decoded, fragment).length) hidden = true;
+      // 重叠窗口也检查私钥头尾，头尾按出现顺序更新，下一行继续沿用。
+      for (const match of decoded.matchAll(/-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/g)) {
+        if (match[1] === 'BEGIN' || privateBlock) hidden = true;
+        privateBlock = match[1] === 'BEGIN';
+      }
+    }
+
+    function scanSegment(final = false) {
+      // 人造边界用哨兵标记，避免把窗口边缘误当作配置行或词语边界。
+      scan(overlap + segment + (final ? '' : '\u0000'), !final);
+      if (!final) {
+        overlap = 'A' + (overlap + segment).slice(-LOG_SCAN_BLOCK);
+        segment = '';
+      }
+    }
+
+    function append(text) {
+      if (!overflow) {
+        const bytes = Buffer.from(text);
+        const remaining = prefix.length - prefixBytes;
+        const copied = bytes.copy(prefix, prefixBytes, 0, Math.min(remaining, bytes.length));
+        prefixBytes += copied;
+        overflow = bytes.length > remaining;
+      }
+      for (let offset = 0; offset < text.length;) {
+        // 保留刚填满的块，直到确认还有后续内容，独立配置行留到真实换行再判断。
+        if (segment.length === LOG_SCAN_BLOCK) scanSegment();
+        const end = Math.min(offset + LOG_SCAN_BLOCK - segment.length, text.length);
+        segment += text.slice(offset, end);
+        offset = end;
+      }
+    }
+
+    function emit() {
+      scanSegment(true);
+      const truncated = overflow || prefixBytes > LOG_LINE_BYTES;
+      let visible;
+      if (!overflow) {
+        const complete = prefix.toString('utf8', 0, prefixBytes);
+        // 完整的长行还可验证横跨多个窗口的赋值，并按 JSON 结构解析会话 ID。
+        if (truncated) scan(complete, false);
+        visible = stripColor(complete).replace(/\r$/, '');
+      }
+      if (parseEvents && visible?.startsWith('{')) {
+        try {
+          const event = JSON.parse(visible);
+          if (event && ['thread.started', 'session.started', 'session.created'].includes(event.type)) {
+            const session = event.thread_id ?? event.session_id;
+            if (typeof session === 'string' && SESSION_ID.test(session)) job.resume_id = session;
+          }
+          if (event?.type === 'item.completed' && event.item?.type === 'agent_message' && typeof event.item.text === 'string') {
+            job.last_message = continuedPrivateBlock
+              ? CODER_HIDDEN_LINE : shorten(redactLogs(stripColor(event.item.text)).text, 4_000);
+          }
+        } catch {
+          // 普通文本或无法解析的 JSONL 保持为日志。
+        }
+      }
+      // 过长且不完整的行保留提示，避免回显横跨多个窗口的未闭合凭据。
+      const preview = overflow ? '' : stripColor(new TextDecoder().decode(
+        prefix.subarray(0, Math.min(prefixBytes, LOG_LINE_BYTES)), { stream: true },
+      ));
+      const row = hidden ? CODER_HIDDEN_LINE : truncated ? preview + LOG_TRUNCATED : visible;
+      rows.push(row);
+      retainedBytes += Buffer.byteLength(row);
+      if (hidden) job.redacted_count += 1;
+      while (rows.length > MAX_TAIL || retainedBytes > LOG_TAIL_BYTES) {
+        retainedBytes -= Buffer.byteLength(rows.shift());
+      }
+      scheduleSave();
+      prefixBytes = 0;
+      overlap = '';
+      segment = '';
+      overflow = false;
+      continuedPrivateBlock = privateBlock;
+      hidden = privateBlock;
+    }
+
+    stream.on('data', chunk => {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const newline = chunk.indexOf('\n', offset);
+        const end = newline === -1 ? chunk.length : newline;
+        append(chunk.slice(offset, end));
+        if (newline === -1) break;
+        emit();
+        offset = newline + 1;
+      }
+    });
+    stream.on('end', () => {
+      if (prefixBytes || overflow) emit();
+      prefix = null;
+    });
+  }
+
+  function terminate(state, status) {
+    if (state.desired) return;
+    signalJob(state.child, 'SIGTERM');
+    state.desired = status;
+    state.kill = setTimeout(() => {
+      try {
+        signalJob(state.child, 'SIGKILL');
+      } catch {
+        console.error('mini-mcp 无法结束任务进程组，请在本机检查。');
+      }
+    }, KILL_GRACE_MS);
+  }
+
+  function start({ project: alias, task, engine: name = 'codex', resume_id: requested }, onFinished) {
+    if (closing) throw new Error('本机 Agent 正在停止。');
+    const project = getProject(alias);
+    if (!project.allowCoder) throw new Error('该项目未开启 allowCoder。');
+    if (typeof task !== 'string' || !task.trim() || task.length > 256_000) {
+      throw new Error('task 需为非空文本，长度最多 256000 字符。');
+    }
+    assertSafe(task);
+    if (typeof name !== 'string' || !Object.hasOwn(engines, name)) throw new Error('未配置该引擎。');
+    const active = [...jobs.values()].find(item => item.project_root === project.root
+      && (item.status === 'running' || processGroupAlive(item.pid)));
+    if (active) throw new Error(`项目已有执行中的任务，job_id=${active.job_id}`);
+    const engine = engines[name];
+    if (requested !== undefined) {
+      if (typeof requested !== 'string' || !SESSION_ID.test(requested)) throw new Error('resume_id 格式无效。');
+      const known = [...jobs.values()].some(job => job.resume_id === requested
+        && job.project_root === project.root && job.project === project.alias && job.engine === name);
+      if (!known) throw new Error('该会话未绑定到当前项目和引擎。');
+    }
+    const invocation = engineInvocation(engine, project, requested);
+    // 基线读取设短截止时间，较大的仓库可以先缩小本地变更后再启动。
+    const deadline = Date.now() + 4_000;
+    const baselineGit = (args, missing = false) => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('读取 Git 基线超时，任务未启动。');
+      return git(project, args, { timeout: remaining, missing });
+    };
+    const top = utf8(baselineGit(['rev-parse', '--show-toplevel'])).replace(/\n$/, '');
+    if (fs.realpathSync(top) !== project.root) throw new Error('项目白名单目录必须是 Git 仓库根目录。');
+    const headRef = baselineGit(['rev-parse', '--verify', '--quiet', '--short', 'HEAD'], true);
+    const head = headRef ? utf8(headRef).trim() : null;
+    const diffHash = createHash('sha256');
+    for (const opts of [[], ['--cached']]) {
+      const bytes = baselineGit(['diff', ...opts, '--no-ext-diff', '--no-textconv', '--full-index', '--']);
+      diffHash.update(`${bytes.length}:`).update(bytes);
+    }
+    makeRoom();
+    const job = {
+      job_id: randomUUID(), project: project.alias, project_root: project.root, engine: name,
+      status: 'running', started_at: Date.now(), base_head: head, base_diff: diffHash.digest('hex'),
+      task_summary: shorten(redactLogs(stripColor(task)).text, 120),
+      stdout: [], stderr: [], redacted_count: 0,
+    };
+    if (requested) job.resume_id = requested;
+    jobs.set(job.job_id, job);
+    try {
+      persist();
+    } catch {
+      jobs.delete(job.job_id);
+      throw new Error('无法保存本机任务状态，未启动任务。');
+    }
+
+    const child = spawn(invocation.command, invocation.args, {
+      cwd: project.root, env: coderEnvironment(), detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    job.pid = child.pid;
+    let resolveClosed;
+    const closed = new Promise(resolve => { resolveClosed = resolve; });
+    const state = { child, closed, desired: null, kill: null };
+    running.set(job.job_id, state);
+    logStream(child.stdout, job, 'stdout', true);
+    logStream(child.stderr, job, 'stderr', false);
+    child.stdin.on('error', () => {});
+    child.once('error', () => { job.reason = '引擎进程启动失败。'; });
+    const timeout = setTimeout(() => {
+      try {
+        terminate(state, 'timeout');
+      } catch {
+        console.error('mini-mcp 任务超时且无法结束进程组，请在本机检查。');
+      }
+    }, timeoutMs);
+    child.once('close', (code, signal) => {
+      clearTimeout(timeout);
+      // 进程组的子进程可能已关闭管道但仍存活，保留终止宽限期。
+      if (!processGroupAlive(job.pid)) clearTimeout(state.kill);
+      if (!state.kill && processGroupAlive(job.pid)) {
+        try {
+          signalJob(child, 'SIGKILL');
+        } catch {
+          console.error('mini-mcp 任务存在未退出的子进程，请在本机检查。');
+        }
+      }
+      running.delete(job.job_id);
+      job.status = state.desired ?? (code === 0 ? 'done' : 'failed');
+      job.finished_at = Date.now();
+      job.exit_code = code;
+      job.signal = signal;
+      if (!processGroupAlive(job.pid)) delete job.pid;
+      try {
+        persist();
+      } catch {
+        console.error('mini-mcp 无法保存任务结束状态，请在本机检查状态目录。');
+      }
+      if (job.status !== 'stopped') onFinished();
+      notifyCompletion(job.status);
+      resolveClosed();
+    });
+    try {
+      persist();
+    } catch {
+      child.stdin.end();
+      terminate(state, 'failed');
+      throw new Error('无法登记任务进程，已请求终止。');
+    }
+    const prompt = engine.type === 'codex'
+      ? '在当前白名单项目内完成明确的修改和验证，严禁执行 git commit 或 git push，严禁读取或发送密钥。\n\n任务如下\n' + task
+      : task;
+    child.stdin.end(prompt);
+    return publicJob(job);
+  }
+
+  function check({ job_id: id, tail_lines: tailLines, include_diff: includeDiff }) {
+    const job = requireJob(id);
+    const fallbackTail = job.status === 'failed' || job.status === 'timeout' ? 15 : 0;
+    const tail = jobNumber(tailLines, fallbackTail, 0, MAX_TAIL, 'tail_lines');
+    const result = {
+      ...publicJob(job), elapsed_ms: Math.max(0, (job.finished_at ?? Date.now()) - job.started_at),
+      exit_code: job.exit_code ?? null, redacted_count: job.redacted_count,
+      ...(tail ? { stdout: job.stdout.slice(-tail).join('\n'), stderr: job.stderr.slice(-tail).join('\n') } : {}),
+    };
+    if (job.last_message !== undefined) result.last_message = job.last_message;
+    if (job.resume_id) result.resume_id = job.resume_id;
+    if (job.reason) result.reason = job.reason;
+    if (job.status !== 'running' && includeDiff !== false) {
+      try {
+        const project = getProject(job.project);
+        if (project.root !== job.project_root) throw new Error('项目路径已变化。');
+        result.git = gitInspect({ project: job.project, include_diff: true, max_diff_chars: 4_000 }, { compact: true });
+      } catch (error) {
+        const safe = redactLogs(error.message);
+        result.diff_error = safe.text;
+      }
+    }
+    return result;
+  }
+
+  async function stop({ job_id: id }) {
+    const job = requireJob(id);
+    const state = running.get(id);
+    if (!state) return { ...publicJob(job), stopped: false };
+    terminate(state, 'stopped');
+    await state.closed;
+    return { ...publicJob(job), stopped: job.status === 'stopped' };
+  }
+
+  async function close() {
+    closing = true;
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    await Promise.all([...running.values()].map(state => {
+      terminate(state, 'stopped');
+      return state.closed;
+    }));
+  }
+
+  return { start, check, stop, close, recentJobs };
+}
+
+async function main() {
+  const version = process.versions.node.split('.').map(Number);
+  if (version[0] < 24 || (version[0] === 24 && version[1] < 5) || typeof WebSocket !== 'function') {
+    throw new Error('请使用 Node.js 24.5 或更新版本。');
+  }
+  const args = process.argv.slice(2);
+  if (args.length && (args.length !== 2 || args[0] !== '--config' || !args[1])) {
+    throw new Error('用法 node agent/agent.mjs [--config 文件路径]');
+  }
+  const workbench = defaultWorkbench();
+  const configPath = path.resolve(args[1] ?? path.join(workbench, 'mini-mcp.json'));
+  let config;
+  try {
+    const info = fs.statSync(configPath);
+    if (!info.isFile()) throw new Error();
+    if ((info.mode & 0o777) !== 0o600) console.error('建议将 mini-mcp 配置文件权限设为 0600。');
+    config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  } catch { throw new Error('无法读取 mini-mcp 本机配置。'); }
+  if (!plainObject(config) || typeof config.deviceId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(config.deviceId)
+    || typeof config.agentKey !== 'string' || config.agentKey.length < 16 || typeof config.workerUrl !== 'string') {
+    throw new Error('workerUrl、deviceId 或 agentKey 配置无效。');
+  }
+  let endpoint;
+  try {
+    endpoint = new URL(config.workerUrl);
+    if (!['https:', 'wss:'].includes(endpoint.protocol) || endpoint.username || endpoint.password
+      || endpoint.search || endpoint.hash || endpoint.pathname !== '/') throw new Error();
+    endpoint.protocol = 'wss:';
+    endpoint.pathname = `/u/${config.deviceId}/agent`;
+  } catch { throw new Error('workerUrl 必须是 HTTPS 或 WSS 源地址。'); }
+  const unlock = instanceLock(workbench);
+  let agent;
+  let disconnect;
+  let stopping = false;
+  async function stop() {
+    if (stopping) return;
+    stopping = true;
+    try {
+      disconnect?.();
+      await agent?.close();
+    } finally {
+      unlock();
+    }
+  }
+  try {
+    agent = createAgent(config, { workbench });
+    disconnect = connect(config, agent, endpoint);
+    process.once('SIGINT', () => void stop());
+    process.once('SIGTERM', () => void stop());
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch(error => {
+    console.error(error.code ? '无法启动 mini-mcp Agent，请检查本机配置和目录权限。' : error.message);
+    process.exitCode = 1;
+  });
+}
