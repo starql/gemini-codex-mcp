@@ -236,34 +236,124 @@ test('执行超时终止，重启时将遗留 running 标为 failed', async t =>
   assert.match(recovered.reason, /重启/);
 });
 
-test('Codex 类型使用指定绝对二进制、写入沙箱参数和 stdin，续跑时把参数置于 resume 前', async t => {
-  const { root, repo, workbench, config } = fixture(t);
+test('Codex 派单应用模型和档位默认值，保留沙箱和 stdin，并按本轮用量报告模型', async t => {
+  const { root, repo, workbench, config, state, call } = fixture(t);
   const executable = path.join(root, 'codex-fixture.mjs');
+  const originalCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = path.join(root, 'codex-home');
+  t.after(() => {
+    if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = originalCodexHome;
+  });
   fs.writeFileSync(executable, `#!${process.execPath}
+    import fs from 'node:fs';
+    import path from 'node:path';
     let input = '';
     for await (const part of process.stdin) input += part;
-    console.log(JSON.stringify({type:'thread.started',thread_id:${JSON.stringify(mockSession)}}));
-    console.log(JSON.stringify({args:process.argv.slice(2), input}));
+    const args = process.argv.slice(2);
+    const session = ${JSON.stringify(mockSession)};
+    const folder = path.join(process.env.CODEX_HOME, 'sessions', '2026', '12', '09');
+    fs.mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, 'rollout-test-' + session + '.jsonl');
+    const record = model => JSON.stringify({
+      type: 'token_usage_record', timestamp: new Date().toISOString(), payload: {model},
+    }) + '\\n';
+    if (!args.includes('resume')) {
+      fs.appendFileSync(file, record(args.includes('--model') ? 'gpt-observed' : 'gpt-6.2-sol'));
+    }
+    console.log(JSON.stringify({type:'thread.started',thread_id:session}));
+    console.log(JSON.stringify({args, input}));
   `, { mode: 0o700 });
   const agent = createAgent({ ...config, engines: { codex: { type: 'codex', command: executable } } }, { workbench });
   t.after(() => agent.close());
-  async function invoke(task, resume) {
-    const job = await agent.call('coder_start', { project: 'demo', task, ...(resume ? { resume_id: resume } : {}) });
+  async function invoke(task, settings, expectedOptions, expectedModel) {
+    const job = await agent.call('coder_start', { project: 'demo', task, ...settings });
+    assert.deepEqual(job.codex_options, expectedOptions);
+    assert.equal(job.model, undefined);
     const done = await eventually(() => agent.call('coder_check', { job_id: job.job_id, tail_lines: 2 }), value => value.status !== 'running');
     assert.equal(done.status, 'done');
     assert.equal(done.resume_id, mockSession);
+    assert.equal(done.model, expectedModel);
+    assert.deepEqual(done.codex_options, expectedOptions);
+    const saved = JSON.parse(fs.readFileSync(state, 'utf8')).find(item => item.job_id === job.job_id);
+    assert.equal(saved.model, expectedModel);
+    assert.deepEqual(saved.codex_options, expectedOptions);
     const result = JSON.parse(done.stdout.split('\n').at(-1));
     assert.match(result.input, /严禁执行 git commit 或 git push/);
     assert.ok(result.input.endsWith(task));
     assert.ok(!result.args.includes(task));
     return result.args;
   }
-  const args = await invoke('修改测试项目\n保留这行');
+  const defaults = { reasoning_effort: 'high', service_tier: 'ultrafast' };
+  const args = await invoke('修改测试项目\n保留这行', {}, defaults, 'gpt-6.2-sol');
   assert.equal(args[0], 'exec');
   assert.equal(args[args.indexOf('-C') + 1], fs.realpathSync(repo));
   assert.equal(args[args.indexOf('-s') + 1], 'workspace-write');
   assert.ok(args.includes('--json'));
-  assert.deepEqual(await invoke('继续检查这个任务', mockSession), [...args.slice(0, -1), 'resume', mockSession, '-']);
+  assert.ok(args.includes('--ignore-user-config'));
+  assert.ok(args.includes('approval_policy="never"'));
+  assert.ok(args.includes('sandbox_workspace_write.network_access=false'));
+  assert.ok(!args.includes('--model'));
+  assert.deepEqual(args.slice(-5), ['-c', 'model_reasoning_effort="high"', '-c', 'service_tier="ultrafast"', '-']);
+  assert.deepEqual(await invoke('继续检查这个任务', { resume_id: mockSession }, defaults, undefined),
+    [...args.slice(0, -1), 'resume', mockSession, '-']);
+  const overrides = { model: 'gpt-6.2-astra', reasoning_effort: 'medium', service_tier: 'standard' };
+  const alternative = await invoke('指定模型和档位', overrides, overrides, 'gpt-observed');
+  assert.deepEqual(alternative.slice(-7), [
+    '--model', 'gpt-6.2-astra', '-c', 'model_reasoning_effort="medium"', '-c', 'service_tier="default"', '-',
+  ]);
+  for (const [invalid, expected] of [
+    [{ model: '--profile' }, /模型 ID/], [{ reasoning_effort: 'extreme' }, /推理档位/],
+    [{ service_tier: 'turbo' }, /service_tier/], [{ model: fakeKey }, /sk-token/],
+  ]) {
+    await assert.rejects(() => agent.call('coder_start', { project: 'demo', task: '检查参数', ...invalid }), expected);
+  }
+  await assert.rejects(() => call('coder_start', { project: 'demo', task: '检查参数', engine: 'mock', model: 'gpt-6.2-sol' }), /仅适用于 Codex/);
+});
+
+test('Codex 只在白名单指定的当前分支获得本地提交权限', async t => {
+  const { repo, config, workbench, root } = fixture(t);
+  const executable = path.join(root, 'mock-codex-commit');
+  fs.writeFileSync(executable, `#!${process.execPath}
+    let input = '';
+    for await (const part of process.stdin) input += part;
+    console.log(JSON.stringify({ args: process.argv.slice(2), input }));
+  `, { mode: 0o700 });
+  const branch = 'codex/scan';
+  git(repo, 'switch', '-c', branch);
+  const agent = createAgent({
+    ...config,
+    projects: { ...config.projects, demo: { path: repo, allowCoder: true, commitBranch: branch } },
+    engines: { codex: { type: 'codex', command: executable } },
+  }, { workbench });
+  t.after(() => agent.close());
+
+  const list = await agent.call('repo_list');
+  assert.equal(list.projects.find(project => project.alias === 'demo').commitBranch, branch);
+  async function invocation() {
+    const job = await agent.call('coder_start', { project: 'demo', task: '验收权限配置' });
+    const done = await eventually(() => agent.call('coder_check', {
+      job_id: job.job_id, tail_lines: 1, include_diff: false,
+    }), result => result.status !== 'running');
+    assert.equal(done.status, 'done');
+    return JSON.parse(done.stdout);
+  }
+  const enabled = await invocation();
+  assert.ok(enabled.args.includes('default_permissions="mini_mcp_commit"'));
+  assert.ok(!enabled.args.includes('workspace-write'));
+  const profile = enabled.args.find(arg => arg.startsWith('permissions.mini_mcp_commit='));
+  assert.ok(profile.includes('network={enabled=false}'));
+  const gitDir = path.join(fs.realpathSync(repo), '.git');
+  for (const [name, access] of [['HEAD', 'read'], ['refs', 'read'], ['config', 'read'], [`refs/heads/${branch}`, 'write']]) {
+    assert.ok(profile.includes(`${JSON.stringify(path.join(gitDir, name))} = "${access}"`));
+  }
+  assert.match(enabled.input, /门禁通过后再提交/);
+
+  git(repo, 'switch', 'main');
+  const disabled = await invocation();
+  assert.ok(disabled.args.includes('workspace-write'));
+  assert.ok(!disabled.args.includes('default_permissions="mini_mcp_commit"'));
+  assert.match(disabled.input, /严禁执行 git commit 或 git push/);
 });
 
 test('本机原生 WSS 走隔离代理，拒绝第二实例，日志不含反连口令', async t => {
@@ -521,23 +611,39 @@ test('macOS 通知异步启动，只交付固定提示，启动错误不影响�
   }
 });
 
-test('调用和回传字符分别触发提醒，按项目读取不清零，项目总览或空闲 20 分钟会重置', async t => {
-  const { repo, call } = fixture(t);
+test('换对话提醒结合回传量和不同结果数，项目独立且活跃期间只提醒一次', async t => {
+  const { repo, config, call } = fixture(t);
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
-  assert.equal((await call('repo_list')).context_hint, undefined);
-  for (let i = 0; i < 8; i++) {
+  const read = (project, file) => call('file_read', { project, path: file });
+  for (let i = 0; i < 20; i++) {
     assert.equal((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, undefined);
   }
-  assert.match((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, /新开干净对话/);
+  for (let i = 0; i < 12; i++) {
+    fs.writeFileSync(path.join(repo, `medium-${i}.txt`), '文'.repeat(4000));
+  }
+  for (let i = 0; i < 11; i++) {
+    assert.equal((await read('demo', `medium-${i}.txt`)).context_hint, undefined);
+  }
+  assert.equal((await read('demo', 'medium-10.txt')).context_hint, undefined);
   assert.equal((await call('repo_list')).context_hint, undefined);
-  await call('repo_list', { project: 'demo', depth: 0 });
-  fs.writeFileSync(path.join(repo, 'long.txt'), '普通内容'.repeat(11000));
-  assert.match((await call('file_read', { project: 'demo', path: 'long.txt' })).context_hint, /新开干净对话/);
-  now += 20 * 60_000 - 1;
-  assert.match((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, /新开干净对话/);
-  now += 20 * 60_000 + 1;
-  assert.equal((await call('repo_list', { project: 'demo', depth: 0 })).context_hint, undefined);
+
+  for (let i = 0; i < 3; i++) {
+    fs.writeFileSync(path.join(config.projects.other.path, `large-${i}.txt`), '文'.repeat(30000));
+  }
+  assert.equal((await read('other', 'large-0.txt')).context_hint, undefined);
+  assert.equal((await read('other', 'large-1.txt')).context_hint, undefined);
+  assert.equal((await read('other', 'large-1.txt')).context_hint, undefined);
+  assert.match((await read('other', 'large-2.txt')).context_hint, /开个新对话/);
+  assert.match((await read('demo', 'medium-11.txt')).context_hint, /开个新对话/);
+  assert.equal((await read('demo', 'medium-11.txt')).context_hint, undefined);
+  now += 60 * 60_000 - 1;
+  assert.equal((await read('demo', 'medium-11.txt')).context_hint, undefined);
+  now += 60 * 60_000;
+  for (let i = 0; i < 11; i++) {
+    assert.equal((await read('demo', `medium-${i}.txt`)).context_hint, undefined);
+  }
+  assert.match((await read('demo', 'medium-11.txt')).context_hint, /开个新对话/);
 });
 
 test('只提示根目录中可以安全读取的项目地图，依次尝试两个文件名', async t => {
@@ -558,7 +664,7 @@ test('只提示根目录中可以安全读取的项目地图，依次尝试两�
   assert.equal((await call('git_inspect', { project: 'demo' })).map_file, undefined);
 });
 
-test('两项任务完成后提醒换对话，跨重置保留最近三条脱敏项目摘要', async t => {
+test('小任务连续结束后无需换对话，跨重启保留最近三条脱敏项目摘要', async t => {
   const { root, workbench, config, state } = fixture(t);
   const script = path.join(root, 'recent-job.mjs');
   const childMessage = `已测试\n${fakeKey}\n${'🙂'.repeat(200)}`;
@@ -587,7 +693,10 @@ test('两项任务完成后提醒换对话，跨重置保留最近三条脱敏�
   assert.equal((await call('repo_list', pathArg)).context_hint, undefined);
   const second = await begin(2);
   await done(second);
-  assert.match((await call('git_inspect', pathArg)).context_hint, /新开干净对话/);
+  assert.equal((await call('git_inspect', pathArg)).context_hint, undefined);
+  for (let i = 0; i < 12; i++) {
+    assert.equal((await call('coder_check', { job_id: second.job_id, include_diff: false })).context_hint, undefined);
+  }
 
   const third = await begin(3);
   assert.equal((await call('repo_list')).context_hint, undefined);

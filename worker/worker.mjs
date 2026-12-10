@@ -12,6 +12,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
+const choice = (values, description) => ({ type: 'string', enum: values, description });
 const integer = (maximum, minimum = 1) => ({ type: 'integer', minimum, ...(maximum ? { maximum } : {}) });
 const tool = (name, description, properties, required = []) => ({
   name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
@@ -23,7 +24,12 @@ export const TOOLS = [
   tool('git_inspect', '读取 Git 状态、提交和真实差异', {
     project: string, path: string, include_diff: boolean, max_diff_chars: integer(60_000), log_n: integer(20, 0),
   }, ['project']),
-  tool('coder_start', '用户确认方案后启动异步代码任务', { project: string, task: string, engine: string, resume_id: string }, ['project', 'task']),
+  tool('coder_start', '用户确认方案后启动异步代码任务', {
+    project: string, task: string, engine: string, resume_id: string,
+    model: { type: 'string', description: 'Codex 模型 ID，例如 gpt-6.2-sol；省略时由 Codex 选择。' },
+    reasoning_effort: choice(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'Codex 推理档位，默认 high。'),
+    service_tier: choice(['standard', 'fast', 'ultrafast'], 'Codex 请求的速度档位，默认 ultrafast；可用档位由模型和账号决定。'),
+  }, ['project', 'task']),
   tool('coder_check', '查询执行状态、脱敏日志和实际改动', { job_id: string, tail_lines: integer(200, 0), include_diff: boolean }, ['job_id']),
   tool('coder_stop', '停止正在执行的代码任务', { job_id: string }, ['job_id']),
 ];
@@ -32,11 +38,12 @@ const instructions = [
   '先调用 repo_list 查可用项目。优先用 code_search 定位，再用 file_read 分段读所需行，严禁整本翻阅大文件。',
   '调用 repo_list 或 git_inspect 后，利用 recent_jobs 承接项目进度，优先查看 map_file 提示。调研和策划阶段只读，与用户确认方案后才调用 coder_start。',
   '派单给 coder_start 前写清具体目标文件和验证命令。返工优先复用 recent_jobs 或 coder_check 中同一项目的 resume_id。',
+  '用户指定 Codex 模型、推理或速度时，将其填入 coder_start 的 model、reasoning_effort 或 service_tier，不要只写进 task。推理和速度未指定时分别默认 high 和 ultrafast。',
   '若用户本轮上传了视频、音频或大量截图，先总结纯文本要点并提醒用户新开纯文本对话，再在新对话中改代码。',
   '拿到 job_id 后必须立刻回复用户 job_id 并结束当前回合，严禁在同一轮调用 coder_check 或连续轮询。',
   '等待用户告知任务已完成后，再调用一次 coder_check。即使返回 running，也应答复用户并结束回合，不自动重试。',
-  '按真实测试结果和 Git diff 审核。需要完整差异时，按文件路径调用 git_inspect。完成一个大阶段后，提醒用户新开干净对话。',
-  '若工具返回 context_hint，在回复末尾用一句话提醒用户可新开干净对话。',
+  '按真实测试结果和 Git diff 审核。需要完整差异时，按文件路径调用 git_inspect。',
+  '关于项目工具回传过多的提醒，只在收到 context_hint 时，在该轮答复末尾转述一次。',
 ].join(' ');
 const empty = (status, headers) => new Response(null, { status, headers });
 const json = (data, status = 200, headers) => Response.json(data, { status, headers });
@@ -353,6 +360,7 @@ function validToolArguments(schema, args) {
     if (!Object.hasOwn(schema.properties, name)) return false;
     if (value === null) return !schema.required.includes(name);
     const constraint = schema.properties[name];
+    if (constraint.enum && !constraint.enum.includes(value)) return false;
     if (constraint.type !== 'integer') return typeof value === constraint.type;
     return Number.isSafeInteger(value) && value >= constraint.minimum
       && (constraint.maximum === undefined || value <= constraint.maximum);

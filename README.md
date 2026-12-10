@@ -115,9 +115,17 @@ https://worker.example.invalid/u/YOUR_DEVICE_ID/mcp
 1. **先只读。** 发「请用 `repo_list` 查项目，看看 `demo` 的 README 和 Git 状态，给一个小修改方案，先不要派单。」读代码优先用 `code_search` 定位，再用 `file_read` 按行读取。
 2. **同意后派单。** 只试读时保持 `allowCoder: false`。要试修改，改成 `true` 并重启 Agent，然后说「同意，在 `demo` 只改方案提到的文件并运行指定检查。拿到 `job_id` 就结束本轮，不提交或推送。」Gemini 应先回任务号，任务在 Mac 后台继续。结束时 Agent 会输出带响铃字符的提示，并在 macOS 尝试弹出通知。
 3. **完成后查一次。** 回原对话发「查」。查 `coder_check` 的状态、退出码、`last_message` 和实际 Git 差异。成功时默认省略日志，失败或超时默认返回最近 15 行脱敏日志；必要时可显式传 `tail_lines`。自动附带的 diff 有 4,000 字符预算，含 `diff_stat` 概览。要看某个已跟踪文件更长的 diff，用 `git_inspect` 按 `path` 查；新文件看状态清单，再用 `file_read` 读正文。任务若仍在跑，稍后手动查一次即可。
-4. **换对话接着做。** 新对话里说「先用 `repo_list` 查看 `demo` 的 `recent_jobs`，找上一单的 `resume_id`，复用同一项目和引擎继续。」只有 Codex 返回了可提取的会话 ID 才能续跑。看到 `context_hint` 或一个大步骤已结束，也可以换新对话再继续。
+4. **换对话接着做。** 新对话里说「先用 `repo_list` 查看 `demo` 的 `recent_jobs`，找上一单的 `resume_id`，复用同一项目和引擎继续。」只有 Codex 返回了可提取的会话 ID 才能续跑。收到 `context_hint` 时，可以做完当前步骤再换对话。
 
-应用提供 7 个工具。`repo_list` 列项目或目录，`file_read` 读文件，`code_search` 找代码，`git_inspect` 看 Git，`coder_start` 派单，`coder_check` 查结果，`coder_stop` 停止正在执行的任务。停止任务会保留已经发生的文件改动。等用户确认方案、避免轮询和禁止提交或推送都写在模型指令里，人工验收时仍应查看实际行为。
+Mini MCP 按项目统计读文件、搜代码、Git 检查和已结束任务的回传。累计达到 128 KiB 且有至少 12 个不同回传，或达到 256 KiB 且有至少 3 个单条 16 KiB 以上的回传时，会提示一次。同一结果去重。重复查询同一任务时，只补计较大返回相对旧返回多出的字节。项目连续 60 分钟没有此类回传后重新统计。这是工具流量提醒，Gemini 的实际上下文和用量请以 Gemini 为准。
+
+应用提供 7 个工具。`repo_list` 列项目或目录，`file_read` 读文件，`code_search` 找代码，`git_inspect` 看 Git，`coder_start` 派单，`coder_check` 查结果，`coder_stop` 停止正在执行的任务。停止任务会保留已经发生的文件改动。默认派单只能修改和验证。需要任务在验收后本地提交时，为项目配置下方的 `commitBranch`。
+
+### 给这一单选 Codex 模型和档位
+
+直接对 Gemini 说「这单用 GPT‑6.2 Sol，推理 High，速度 Ultrafast」，它会把对应值填进 `coder_start` 的 `model`、`reasoning_effort` 和 `service_tier`。不指定时，模型交给 Codex 自己选择，推理默认 `high`，速度默认请求 `ultrafast`。续跑时也可以单独给这一单指定档位。
+
+速度可以选 `standard`（标准）、`fast`（快速）或 `ultrafast`（超快）。超快取决于模型和账号是否支持，消耗额度也可能更高。选的模型没有超快时，可明确指定快速或标准。`coder_start` 和 `coder_check` 的 `codex_options` 记录的是请求值。只有本轮 Codex 用量记录里查到模型时，`coder_check` 才会额外显示实际模型 `model`。
 
 ## 管理目录、权限和进度
 
@@ -134,6 +142,7 @@ https://worker.example.invalid/u/YOUR_DEVICE_ID/mcp
 
 - 条目名就是 Gemini 里说的项目别名。用字母、数字、连字符或下划线，首字符用字母或数字。一个仓库一个条目，方便按项目控制权限。
 - `false` 可以列目录、读文件、搜代码和看 Git，`true` 还允许调用 Codex 做修改和验证。要撤下目录，删掉对应条目。
+- 可选的 `"commitBranch": "codex/example-task"` 允许 Codex 在该项目已检出的指定任务分支上执行本地 `git add` 和 `git commit`。它需要 `allowCoder: true`、支持自定义权限配置的 Codex CLI，以及仓库自有的 `.git` 目录。派单时写清要提交的文件和必须通过的门禁。其他分支使用普通工作区权限。沙盒里的命令仍禁用网络。
 - 保存后重启 Mac Agent，再让 Gemini 跑 `repo_list` 确认。原有 Gemini 连接和 Worker 可以继续用。也可以让本机 Codex 帮你编辑这份 JSON 和重启 Agent。
 - 本地任务记录在 `~/.ai-workbench/run/mini-mcp-jobs.json`，权限为 `0600`，最近保留 50 条。记录含任务元数据、会话绑定和脱敏日志尾部。重启时仍记录为执行中的任务会标成失败。
 - `repo_list({ project })` 和 `git_inspect({ project })` 最多可返回 3 条最近已完成的任务摘要。仓库根目录若有能安全读取的 `PROJECT_MAP.md` 或 `项目活地图.md`，`repo_list` 会给出路径提示，方便新对话找入口。

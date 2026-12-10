@@ -219,8 +219,8 @@ test('三种客户端认证均可兑换，错 PKCE 不消费授权码且并发�
     assert.match(response.result.instructions, /立刻回复用户 job_id 并结束当前回合.*严禁在同一轮调用 coder_check/);
     assert.match(response.result.instructions, /等待用户告知任务已完成后，再调用一次 coder_check/);
     assert.match(response.result.instructions, /running.*不自动重试/);
-    assert.match(response.result.instructions, /完成一个大阶段后.*新开干净对话/);
-    assert.match(response.result.instructions, /context_hint.*回复末尾.*新开干净对话/);
+    assert.doesNotMatch(response.result.instructions, /完成一个大阶段后.*新开干净对话/);
+    assert.match(response.result.instructions, /只在收到 context_hint 时，在该轮答复末尾转述一次/);
     assert.match(response.result.instructions, /视频、音频或大量截图.*纯文本要点.*新开纯文本对话.*改代码/);
     assert.match(response.result.instructions, /coder_start 前写清具体目标文件和验证命令.*recent_jobs 或 coder_check.*resume_id/);
     assert.match(response.result.instructions, /recent_jobs 承接项目进度.*map_file/);
@@ -296,6 +296,36 @@ test('MCP Bearer 认证、SSE、工具转发和禁用路由', async () => {
     assert.equal((await f.send(path)).status, 404);
   }
   assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '1.0.0' });
+});
+
+test('派单转发模型、推理及速度选项，保留可选 null 兼容和参数校验', async () => {
+  const f = fixture();
+  const { sockets, instance } = f.hub('device:' + deviceId);
+  const forwarded = [];
+  sockets.push({
+    readyState: 1,
+    send(raw) {
+      const request = JSON.parse(raw);
+      assert.equal(request.tool, 'coder_start');
+      forwarded.push(request.args);
+      instance.webSocketMessage(this, JSON.stringify({ id: request.id, result: { job_id: 'mock-job' } }));
+    },
+  });
+  const schema = TOOLS.find(tool => tool.name === 'coder_start').inputSchema;
+  assert.deepEqual(schema.required, ['project', 'task']);
+  assert.deepEqual(schema.properties.service_tier.enum, ['standard', 'fast', 'ultrafast']);
+  const options = { model: 'gpt-6.2-sol', reasoning_effort: 'high', service_tier: 'ultrafast' };
+  const base = { project: 'demo', task: '验证测试项目' };
+  const call = async arguments_ => sse(await f.mcp({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'coder_start', arguments: arguments_ },
+  }));
+  const explicit = await call({ ...base, ...options });
+  assert.equal(JSON.parse(explicit.result.content[0].text).job_id, 'mock-job');
+  await call({ ...base, model: null, reasoning_effort: null, service_tier: null });
+  for (const invalid of [{ model: true }, { reasoning_effort: 'extreme' }, { service_tier: 'fastest' }]) {
+    assert.equal((await call({ ...base, ...invalid })).error.code, -32602);
+  }
+  assert.deepEqual(forwarded, [{ ...base, ...options }, base]);
 });
 
 test('Agent 升级只在正确密钥下转发，内部请求不携带密钥', async () => {
