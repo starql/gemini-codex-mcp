@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -493,11 +494,14 @@ test('成功查询只附脱敏的最后模型消息，持久化后可重读并�
   const staged = Array.from({ length: 45 }, (_, i) => `staged ${i} ${'foo '.repeat(35)}`).join('\n') + '\n';
   const delta = Array.from({ length: 42 }, (_, i) => `delta ${i} ${'bar '.repeat(35)}`).join('\n') + '\n';
   const message = `最终回复\n${fakeKey}\n${'😀'.repeat(2400)}`;
-  fs.writeFileSync(path.join(repo, 'a\tb.txt'), staged);
-  git(repo, 'add', 'a\tb.txt');
-  fs.writeFileSync(path.join(repo, 'a\tb.txt'), staged + delta);
+  // 补丁必须由任务实际产生，不能把原有改动当作本次成果。
   fs.writeFileSync(path.join(repo, '.env'), 'DUMMY=private-fixture\n');
   fs.writeFileSync(script, `
+    import fs from 'node:fs';
+    import {execFileSync} from 'node:child_process';
+    fs.writeFileSync('a\\tb.txt', ${JSON.stringify(staged)});
+    execFileSync('git', ['add', 'a\\tb.txt']);
+    fs.writeFileSync('a\\tb.txt', ${JSON.stringify(staged + delta)});
     const log = (type, text) => console.log(JSON.stringify({type:'item.completed',item:{type,text}}));
     log('agent_message', '早期模型回复');
     log('agent_message', ${JSON.stringify(message)});
@@ -549,7 +553,7 @@ test('失败和超时默认返回 15 行脱敏尾部，显式 0 禁用日志，�
     const one = await call('coder_check', { ...args, tail_lines: 1 });
     assert.equal(one.stdout, 'out-20');
   }
-  assert.deepEqual(notices, Array(2).fill('\x07mini-mcp 任务失败，可回 Gemini 查结果'));
+  assert.deepEqual(notices, ['\x07mini-mcp 任务失败，可回 Gemini 查结果', '\x07mini-mcp 任务超时，可回 Gemini 查结果']);
 });
 
 test('跨 JSONL 消息的私钥块不会从 last_message 旁路返回', async t => {
@@ -723,4 +727,240 @@ test('小任务连续结束后无需换对话，跨重启保留最近三条脱�
   const restarted = createAgent(settings, { workbench });
   t.after(() => restarted.close());
   assert.deepEqual((await restarted.call('git_inspect', pathArg)).recent_jobs, result.recent_jobs);
+});
+
+test('多设备仅接受本机请求，运行中可找回任务，其他设备和项目不能读取、停止或续跑', async t => {
+  const { call, config, workbench, openAgent, repo } = fixture(t, { multiDevice: true, deviceId: 'GY' });
+  fs.writeFileSync(path.join(repo, 'mini-mcp.multi.json'), '{}');
+  await assert.rejects(call('file_read', { device: 'GY', project: 'demo', path: 'mini-mcp.multi.json' }), /敏感/);
+  const alt = createAgent({ ...config, deviceId: 'Wife' }, { workbench });
+  t.after(() => alt.close());
+  const args = { device: 'GY', project: 'demo', engine: 'mock', task: 'hold', mode: 'implement', request_id: 'fixture-hold' };
+  await assert.rejects(call('repo_list'), /设备/);
+  await assert.rejects(call('coder_start', { ...args, device: 'Wife' }), /设备/);
+  const job = await call('coder_start', args);
+  const query = { device: 'GY', job_id: job.job_id };
+  const project = { device: 'GY', project: 'demo' };
+  assert.equal((await call('repo_list', project)).active_jobs[0].job_id, job.job_id);
+  assert.equal((await call('git_inspect', project)).active_jobs[0].job_id, job.job_id);
+  assert.deepEqual((await call('repo_list', { ...project, project: 'other' })).active_jobs, []);
+  for (const name of ['coder_check', 'coder_stop']) {
+    await assert.rejects(call(name, { ...query, device: 'Wife' }), /设备/);
+    await assert.rejects(alt.call(name, { ...query, device: 'Wife' }), /任务不存在/);
+  }
+  assert.equal((await call('coder_check', query)).status, 'running');
+  assert.equal((await call('coder_stop', query)).status, 'stopped');
+  const edit = await call('coder_start', { ...args, request_id: 'fixture-edit', task: 'edit with session' });
+  await eventually(() => call('coder_check', { ...query, job_id: edit.job_id }), value => value.status === 'done');
+  assert.deepEqual((await call('repo_list', project)).active_jobs, []);
+  const other = createAgent({ ...config, deviceId: 'Wife' }, { workbench });
+  t.after(() => other.close());
+  assert.deepEqual((await other.call('repo_list', { ...project, device: 'Wife' })).recent_jobs, []);
+  await assert.rejects(other.call('coder_start', { ...args, device: 'Wife', resume_id: mockSession }), /未绑定/);
+  assert.equal((await openAgent().call('repo_list', project)).recent_jobs[0].job_id, edit.job_id);
+});
+
+test('两台 Mac 配对仅输出摘要，配置独立且可重复，旧权限原样保留，登录项无密钥', t => {
+  const root = fs.mkdtempSync('/tmp/mini-mcp-pair-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const setup = fileURLToPath(new URL('../agent/setup.mjs', import.meta.url));
+  const run = (dir, args, proxy = 'http://127.0.0.1:1234') => spawnSync(process.execPath, [setup, ...args], {
+    encoding: 'utf8', env: { ...process.env, AI_WORKBENCH_DIR: dir, HTTPS_PROXY: proxy, https_proxy: '' },
+  });
+  const workerUrl = 'https://worker.example.invalid';
+  const previous = { workerUrl, deviceToken: 'old-value', limits: { diff: 2200 }, projects: { demo: { path: root, allowCoder: false } } };
+  fs.writeFileSync(path.join(root, 'mini-mcp.json'), text(previous));
+  const a = run(root, ['pair', 'GY', '--from-current']);
+  assert.equal(a.status, 0, a.stderr);
+  const file = path.join(root, 'mini-mcp.multi.json');
+  const config = JSON.parse(fs.readFileSync(file));
+  assert.equal(mode(file), 0o600);
+  assert.equal(config.multiDevice, true);
+  assert.deepEqual(config.projects, previous.projects);
+  assert.deepEqual(config.limits, previous.limits);
+  assert.equal(config.deviceToken, undefined);
+  assert.equal(fs.readFileSync(path.join(root, 'mini-mcp.json'), 'utf8'), text(previous));
+  assert.deepEqual(JSON.parse(a.stdout), { deviceId: 'GY', keyHash: createHash('sha256').update(config.agentKey).digest('hex') });
+  assert.equal(run(root, ['pair', 'GY', '--from-current']).stdout, a.stdout);
+  assert.equal(run(root, ['pair', 'Wife', workerUrl]).status, 1);
+  const dir = path.join(root, 'second & test');
+  const b = run(dir, ['pair', 'Wife', workerUrl]);
+  assert.equal(b.status, 0, b.stderr);
+  const registry = input => spawnSync(process.execPath, [setup, 'registry'], { input, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(registry(a.stdout + b.stdout).stdout), [JSON.parse(a.stdout), JSON.parse(b.stdout)]);
+  assert.equal(registry(a.stdout + a.stdout).status, 1);
+  const bad = registry(text(config));
+  assert.equal(bad.status, 1);
+  assert.ok(!(bad.stdout + bad.stderr).includes(config.agentKey));
+  assert.notEqual(JSON.parse(a.stdout).keyHash, JSON.parse(b.stdout).keyHash);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'mini-mcp.multi.json'))).projects, {});
+  const plist = run(dir, ['login-plist']);
+  assert.equal(plist.status, 0, plist.stderr);
+  assert.match(plist.stdout, /second &amp; test/);
+  assert.match(plist.stdout, /NODE_USE_ENV_PROXY/);
+  assert.ok(!plist.stdout.includes(JSON.parse(fs.readFileSync(path.join(dir, 'mini-mcp.multi.json'))).agentKey));
+  if (process.platform === 'darwin') {
+    const result = spawnSync('plutil', ['-lint', '-'], { input: plist.stdout, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stdout);
+  }
+  const invalid = run(root, ['login-plist'], 'http://user:private-fixture@127.0.0.1:1234');
+  assert.equal(invalid.status, 1);
+  assert.doesNotMatch(invalid.stderr + invalid.stdout, /private-fixture/);
+});
+
+test('同一台电脑两个不同项目可以并行派单，同一仓库的别名仍共用执行锁', async t => {
+  const { config, workbench } = fixture(t);
+  const agent = createAgent({ ...config, multiDevice: true, deviceId: 'GY',
+    projects: { ...config.projects, mirror: config.projects.demo } }, { workbench });
+  t.after(() => agent.close());
+  const call = (name, args) => agent.call(name, { ...args, device: 'GY' });
+  const start = project => call('coder_start', { project, engine: 'mock', task: 'hold', mode: 'implement', request_id: 'fixture-' + project });
+  const [a, b] = await Promise.all([start('demo'), start('other')]);
+  assert.notEqual(a.job_id, b.job_id);
+  await assert.rejects(start('mirror'), /已有执行中的任务/);
+  assert.equal((await call('coder_stop', { job_id: a.job_id })).stopped, true);
+  assert.equal((await call('coder_check', { job_id: b.job_id })).status, 'running');
+  assert.equal((await call('coder_stop', { job_id: b.job_id })).stopped, true);
+});
+
+test('2.1 请求号去重、改参拒绝、重启对账、任务淘汰后仍防重放', async t => {
+  const { call, openAgent, workbench, repo } = fixture(t, { multiDevice: true, deviceId: 'GY' });
+  const base = { device: 'GY', project: 'demo', task: 'edit', mode: 'implement', engine: 'mock', request_id: 'request-abc-123' };
+  const byRequest = { device: 'GY', request_id: base.request_id };
+  const send = (extra = {}) => call('coder_start', { ...base, ...extra });
+  await assert.rejects(send({ mode: undefined }), /mode/);
+  await assert.rejects(send({ request_id: undefined }), /request_id/);
+  await assert.rejects(send({ request_id: fakeKey }), /sk-token/);
+  await assert.rejects(send({ contract: fakeKey }), /sk-token/);
+  await assert.rejects(send({ mode: 'research' }), /只读沙箱/);
+  const [first, second] = await Promise.all([send(), send()]);
+  assert.equal(second.job_id, first.job_id);
+  assert.equal(second.replayed, true);
+  await assert.rejects(send({ task: 'hold' }), /改参/);
+  await assert.rejects(call('coder_check', { ...byRequest, job_id: first.job_id }), /只提供/);
+  const done = await eventually(() => call('coder_check', byRequest), result => result.status !== 'running');
+  assert.equal(done.status, 'done');
+  assert.equal(done.workspace_drift, false);
+  assert.match(done.git.unstaged_diff, /mock-change/);
+  assert.equal((await send()).replayed, true);
+  fs.writeFileSync(path.join(repo, 'second.txt'), 'later edit\n');
+  const restarted = openAgent();
+  const saved = await restarted.call('coder_check', byRequest);
+  assert.deepEqual(saved.git, done.git);
+  assert.equal(saved.workspace_drift, true);
+  assert.match(saved.warning, /漂移/);
+  assert.equal((await restarted.call('coder_start', base)).job_id, first.job_id);
+  const dir = path.join(workbench, 'run');
+  const state = path.join(dir, fs.readdirSync(dir).find(s => s.startsWith('mini-mcp-jobs-')));
+  const [row] = JSON.parse(fs.readFileSync(state));
+  row.git.unstaged_diff = '+api_key = "abcd1234efgh5678ijkl"';
+  fs.writeFileSync(state, text([row]));
+  const rescanned = await openAgent().call('coder_check', byRequest);
+  assert.equal(rescanned.git, undefined);
+  assert.match(rescanned.diff_error, /隐藏/);
+  row.status = 'running';
+  fs.writeFileSync(state, text([row]));
+  assert.equal((await openAgent().call('coder_check', byRequest)).status, 'unknown');
+  fs.writeFileSync(state, '[]');
+  const expired = openAgent();
+  await assert.rejects(expired.call('coder_start', base), /禁止重复执行/);
+  await assert.rejects(expired.call('coder_check', byRequest), /状态未知/);
+});
+
+test('2.1 三个只读模式不复用会话，实施才可写，真实命令事件、重大分歧和限额可核对', async t => {
+  const { root, config, workbench, notices, repo } = fixture(t);
+  const command = path.join(root, 'fake-codex');
+  const trace = path.join(root, 'trace');
+  fs.writeFileSync(command, `#!${process.execPath}
+    import fs from 'node:fs';
+    let task = '';
+    for await (const part of process.stdin) task += part;
+    fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify({input:task, args:process.argv.slice(2)}));
+    const item = data => console.log(JSON.stringify({type:'item.completed',item:data}));
+    item({type:'command_execution',command:'node --test',exit_code:2});
+    item({type:'command_execution',command:'echo ${fakeKey}',exit_code:0});
+    item({type:'command_execution',command:'echo ${config.agentKey}',exit_code:0});
+    const head = task.endsWith('critique') ? 'NEEDS_DECISION\\n兼容性冲突' : '结果';
+    item({type:'agent_message',text:head + '文'.repeat(5000) + '\\n未验证：物理机'});
+  `, { mode: 0o700 });
+  const agent = createAgent({ ...config, multiDevice: true, deviceId: 'GY',
+    projects: { demo: { path: repo, allowCoder: true, commitBranch: 'main' } },
+    engines: { codex: { type: 'codex', command } },
+  }, { workbench });
+  t.after(() => agent.close());
+  const start = { device: 'GY', project: 'demo', contract: '范围仅限 demo，不得发布，验证应跑单测' };
+  await assert.rejects(agent.call('coder_start', { ...start, mode: 'review', task: 'review',
+    resume_id: mockSession, request_id: 'no-resume' }), /独立/);
+  for (const mode of ['research', 'critique', 'review', 'implement']) {
+    const request_id = 'check-' + mode;
+    await agent.call('coder_start', { ...start, task: mode, mode, request_id });
+    const result = await eventually(() => agent.call('coder_check', { device: 'GY', request_id }), row => row.status !== 'running');
+    assert.equal(result.mode, mode);
+    assert.equal(result.status, mode === 'critique' ? 'needs_decision' : 'done');
+    assert.equal(result.checks[0].command, 'node --test');
+    assert.equal(result.checks[0].exit_code, 2);
+    assert.match(result.checks[1].command, /隐藏/);
+    assert.match(result.checks[2].command, /隐藏/);
+    assert.ok(!text(result).includes(config.agentKey));
+    const run = path.join(workbench, 'run');
+    const saved = fs.readdirSync(run).find(name => /^mini-mcp-jobs-.*json$/.test(name));
+    assert.ok(!fs.readFileSync(path.join(run, saved), 'utf8').includes(config.agentKey));
+    assert.equal(result.unverified, '物理机');
+    assert.ok(result.last_message.length <= (mode === 'implement' ? 1500 : 2500));
+    assert.equal(result.summary_truncated, true);
+    assert.equal(result.stdout, undefined);
+    const { args, input } = JSON.parse(fs.readFileSync(trace));
+    assert.equal(args[args.indexOf('-s') + 1], mode === 'implement' ? 'workspace-write' : 'read-only');
+    assert.ok(!args.includes('default_permissions="mini_mcp_commit"'));
+    assert.match(input, /严禁执行 git commit 或 git push/);
+    assert.ok(input.includes(start.contract));
+    if (mode !== 'implement') assert.match(input, /只读/);
+  }
+  assert.equal(notices.filter(line => line.includes('需要决策')).length, 1);
+});
+
+test('2.1 反重力接班期间拒绝同仓派单，end 后可再次派单', async t => {
+  const { call, config, root, workbench } = fixture(t, { multiDevice: true, deviceId: 'GY', agentKey: 'a'.repeat(64) });
+  const args = { device: 'GY', project: 'demo', mode: 'implement', task: 'edit', engine: 'mock', request_id: 'app-before' };
+  const job = await call('coder_start', args);
+  const query = { device: 'GY', job_id: job.job_id };
+  const filename = path.join(root, 'paired.json');
+  fs.writeFileSync(filename, text(config), { mode: 0o600 });
+  const cli = action => spawnSync(process.execPath,
+    [fileURLToPath(new URL('../agent/handoff.mjs', import.meta.url)), action, job.job_id, '--config', filename],
+    { encoding: 'utf8', env: { ...process.env, AI_WORKBENCH_DIR: workbench } });
+  await eventually(() => call('coder_check', query), row => row.status !== 'running');
+  const begin = cli('begin');
+  assert.equal(begin.status, 0, begin.stderr);
+  const next = { ...args, request_id: 'app-after' };
+  await assert.rejects(call('coder_start', next), /占用/);
+  assert.equal(cli('end').status, 0);
+  assert.equal((await call('coder_start', next)).status, 'running');
+});
+
+test('2.1 主进程先退出时等待同组子进程停止，再保存差异和释放占用', async t => {
+  const { root, call, repo, workbench } = fixture(t, { multiDevice: true, deviceId: 'GY' });
+  fs.writeFileSync(path.join(root, 'mock.mjs'), `
+    import { spawn } from 'node:child_process';
+    spawn(process.execPath, ['-e', \`
+      const fs = require('node:fs');
+      process.on('SIGTERM', () => setTimeout(() => fs.writeFileSync('late.txt','late-write'), 100));
+      fs.writeFileSync('ready.txt', String(process.pid));
+      setTimeout(() => process.exit(0), 5000);
+    \`], { stdio: 'ignore' });
+    setInterval(() => {}, 10000);
+  `);
+  const device = 'GY';
+  const row = await call('coder_start', { device, project: 'demo', engine: 'mock', mode: 'implement',
+    task: 'run', request_id: 'stop-group' });
+  const ready = path.join(repo, 'ready.txt');
+  await eventually(() => fs.existsSync(ready), Boolean);
+  const child = Number(fs.readFileSync(ready, 'utf8'));
+  const query = { device, job_id: row.job_id };
+  assert.equal((await call('coder_stop', query)).status, 'stopped');
+  assert.throws(() => process.kill(child, 0), { code: 'ESRCH' });
+  const result = await call('coder_check', query);
+  assert.equal(result.workspace_drift, false);
+  assert.match(result.git.unstaged_diff, /late-write/);
+  assert.ok(!fs.readdirSync(path.join(workbench, 'run')).some(name => name.startsWith('mini-mcp-writer-')));
 });

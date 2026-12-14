@@ -3,6 +3,7 @@
   "deviceId": "YOUR_DEVICE_ID",
   "agentKey": "REPLACE_WITH_AGENT_KEY",
   "timeoutMs": 600000,
+  "limits": { "implement": 1500, "research": 2500, "critique": 2500, "review": 2500, "diff": 4000 },
   "projects": {
     "demo": {
       "path": "/absolute/path/to/project",

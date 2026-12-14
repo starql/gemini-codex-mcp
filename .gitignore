@@ -7,6 +7,7 @@ node_modules/
 .dev.vars
 .dev.vars.*
 mini-mcp.json
+mini-mcp.multi.json
 /worker/wrangler.toml
 /worker/wrangler.json
 /worker/wrangler.jsonc

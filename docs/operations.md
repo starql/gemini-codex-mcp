@@ -1,0 +1,143 @@
+# 日常管理与排障
+
+[返回首页](../README.md) · [安装与升级](setup.md)
+
+下文使用 2.1 多设备模式。命令默认在 `mini-mcp` 目录执行。配置和运行记录默认放在 `~/.ai-workbench`，自定义目录时，配对、启动和交接命令都要使用同一个 `AI_WORKBENCH_DIR`。
+
+## 管理项目、设备和账号
+
+### 给这台 Mac 增加一个项目
+
+编辑 `~/.ai-workbench/mini-mcp.multi.json` 的 `projects` 字段。下面是这个字段的示例值，请将路径改为真实绝对路径，并保留需要继续开放的已有条目。
+
+```json
+{
+  "demo": { "path": "/absolute/path/to/demo", "allowCoder": true },
+  "web":  { "path": "/absolute/path/to/web",  "allowCoder": false }
+}
+```
+
+- 每个 Git 仓库单独登记一个别名。设备名和项目名使用 1–64 位英文字母、数字、连字符或下划线，首位为字母或数字。不要只用大小写区分不同设备。
+- `false` 允许列目录、读文件、搜代码和查看 Git。`true` 还允许启动本机编码引擎。删除整个条目可撤下项目。
+- 确认任务都结束后重启这台 Mac 的 Agent，让 Gemini 查询设备的项目列表。改项目无需重新部署 Worker。
+- 白名单控制 MCP 工具能访问的项目。Codex 读取哪些内容还受其本地环境、沙箱和工具配置影响。不要挂载主目录、凭据目录或包含多个业务仓库的父目录。
+
+### 给同一个入口加第二台 Mac
+
+1. 在新电脑准备同版本代码、共享规则和独立 Git 仓库。执行 `node agent/setup.mjs pair laptop https://worker.example.invalid`，地址换成已有 Worker 的根地址。每台电脑必须使用自己的设备名和密钥。
+2. 在管理电脑运行 `node agent/setup.mjs registry`，粘贴**所有要保留的设备**的配对摘要，每行一台，回车后按 Control+D。最多 16 台。找不到原摘要时，在原电脑重新执行原配对命令。
+3. 在工具目录执行 `(cd worker && npx wrangler secret put DEVICE_REGISTRY)`，粘贴完整数组。这个操作会替换整张设备表。不要重新生成签名密钥。
+4. 在新电脑配置白名单并启动 Agent。让 Gemini 用空参数 `repo_list` 查看设备。新增设备未出现时，刷新关联应用的工具列表。
+
+撤下设备也用同一个流程，把它从数组中去掉即可。已经启动的任务可能仍在原机运行，需要单独处理。两台电脑使用相同项目名时，每次明确说出目标电脑。
+
+### 用多个 Gemini 账号
+
+每个符合条件的账号在 Gemini 网页分别添加同一个 `/mcp` 地址，并使用同一授权口令。入口没有按人区分权限，所有获准的账号共享项目和任务。它们看不到彼此的 Gemini 聊天记录，但可以查到同一台 Mac 的任务摘要。建议只给互相信任的账号使用。
+
+更换账号或开启新对话后，可以直接发下面这段话。
+
+> 查看 desk 的 demo，先读 active_jobs、recent_jobs 和 Git 状态。告诉我上一单做了什么、现在还有什么没验。先别派单。
+
+最近任务摘要最多 3 条。仓库根目录有可安全读取的 `PROJECT_MAP.md` 或 `项目活地图.md` 时，`map_file` 会提示入口。需要续跑时，只能复用同设备、同项目、同引擎的实施会话。没有 `resume_id` 就按现有证据开新任务。
+
+## 派单参数和额度
+
+Gemini 通常会代填参数。下面是一条 `coder_start` 的示例请求，实际使用时每个新任务都要生成新的请求号。
+
+```json
+{
+  "device": "desk",
+  "project": "demo",
+  "mode": "implement",
+  "request_id": "d98a2953-b55d-453b-8df3-01a672203bb4",
+  "task": "补一条正负数相加为零的测试",
+  "contract": "只改 add.test.mjs。运行 node --test，核实两条测试都通过。不提交、不推送。"
+}
+```
+
+前五项必填。`contract` 最长 3,000 字符，建议写明范围、禁止项、验证命令和通过条件。它是交给 Codex 的任务说明，文件范围仍需通过实际差异复核。
+
+- `request_id` 是派单前生成的请求号，格式为 8–80 位字母、数字、连字符或下划线，首位为字母或数字。原单原参数重试必须沿用原号。内容改变或返工时使用新号。
+- `job_id` 是 Agent 登记后的任务号。查单传原设备和两个编号中的一个。停止任务只能用原设备和任务号。
+- `resume_id` 用于续跑实施会话。调研、挑刺和独立评审都从新会话开始，不能传这个值。
+- 可在单次请求中指定 `model`、`reasoning_effort` 和 `service_tier`。默认由 CLI 选择模型，推理请求 `high`，速度请求 `ultrafast`。速度也可选 `standard` 或 `fast`。实际支持情况和消耗取决于模型及账号。`codex_options` 记录请求值，查到实际模型时才会另有 `model` 字段。
+
+默认任务超时 10 分钟，可调整配置顶层的 `timeoutMs`。配置里的 `limits` 默认将实施摘要限制为 1,500 字符，其余三种摘要各 2,500 字符，差异正文合计 4,000 字符。摘要可设 200–4,000，差异可设 200–12,000。参见[配置样例](../config/mini-mcp.example.json)。
+
+成功时默认不回传原始日志，失败和超时默认返回 stdout、stderr 各最多 15 行脱敏日志。显式指定 `tail_lines` 可取 0–200 行。只想看摘要时设 `include_diff: false`。收到 `context_hint` 可以收尾后开新对话。该提醒按项目统计去重后的工具回传量，无法计量 Gemini 实际 token 或订阅余额。
+
+## 查单和验收
+
+| 返回状态 | 下一步 |
+| --- | --- |
+| `running` | 等 Mac 的完成提示，不要重复派单 |
+| `done` | 对照约定，核对实际执行的检查、通过数和差异 |
+| `needs_decision` | 看冲突和证据，决定下一步后再发新单 |
+| `failed`、`timeout`、`stopped` | 先看退出码、脱敏日志和已留下的改动，再决定是否返工 |
+| `unknown` | 在原机核对进程和工作树，同仓暂时不能继续派单 |
+
+`checks` 最多保留 10 条实际捕获的命令事件与退出码。退出码为 0 也可能一条用例都没执行。对照 `last_message` 和 `unverified` 核对缺口。需要决策时，Codex 可以在最终回复第一行写 `NEEDS_DECISION`。
+
+`coder_check` 保存的是本次任务开始到结束之间可提取的变化，包含符合规则的未跟踪文本。原来已有改动的路径列在 `baseline_files`。同一时间手工编辑的内容也可能算进去。`git_inspect` 读取当前 Git 状态，要看新文件正文可用 `file_read`。独立评审本身通常没有差异，审核时需要对照原实施单。
+
+- `workspace_drift: true` 表示工作区后来变了。只能把该单当历史记录。
+- `false` 表示已检查范围的指纹相同。`null` 表示无法核对。
+- 出现 `evidence_incomplete`、`diff_error`、截断或排除文件时，补查缺失部分。敏感文件、二进制、软链及超过 200 KiB 的单文件可能被排除。脱敏规则无法保证识别全部敏感数据。
+
+任务记录在本机 `run/mini-mcp-jobs-*.json`，按 Worker 和设备区分，权限为 `0600`，最多 50 条。另在 `run/mini-mcp-requests/` 长期保留按请求号等信息计算哈希的空文件，避免详情淘汰后重复执行。清空记录、换工作目录或换机后不能依赖原来的去重保证。
+
+## 登录后自动启动
+
+先用前台方式确认连接成功。等任务结束后停掉前台 Agent，确认没有同名服务在运行。在工具目录执行以下命令。登录项会记录当前 Node 路径、PATH 和无凭据的本机 HTTPS 代理设置。
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents"
+plist="$HOME/Library/LaunchAgents/local.mini-mcp.agent.plist"
+test ! -e "$plist" &&
+  node agent/setup.mjs login-plist > "$plist.tmp" &&
+  plutil -lint "$plist.tmp" &&
+  mv "$plist.tmp" "$plist" &&
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+tail -n 5 "$HOME/.ai-workbench/run/mini-mcp-multi.log"
+```
+
+若登录项已存在，上面的命令会保留它。检查状态用 `launchctl print "gui/$(id -u)/local.mini-mcp.agent"`。确认无运行中任务后，用 `launchctl kickstart -k "gui/$(id -u)/local.mini-mcp.agent"` 重启。
+
+停用时运行 `launchctl bootout "gui/$(id -u)/local.mini-mcp.agent"`，再将对应的 plist 移出 `~/Library/LaunchAgents`。换了 Node、工具目录或代理后，请停用并重新生成登录项。
+
+## 手动交给 Antigravity App
+
+只有在决定换到 App 继续开发时才用。先确认原设备的 `implement` 任务已经结束，仓库没有其他写入。下面两步分开执行。
+
+1. 在原机运行 `node agent/handoff.mjs begin <job_id>`，把占位符换成原任务号。它会占用该仓库，生成权限为 `0600` 的脱敏 Markdown 文件并打印路径。先核对内容，再手动在 App 打开正确的仓库和交接文件。
+2. 确认 App 已彻底停止写入后，用同一任务号运行 `node agent/handoff.mjs end <job_id>`。再请 Gemini 另派只读 `review` 核对当前工作区。
+
+交接命令不会自动启动其他应用。占用期间，共享同一工作目录的 Agent 会拒绝同仓派单，其他编辑器和其他电脑仍可以写文件。交接和恢复命令默认读取多设备配置，可追加 `--config 文件路径`。
+
+## 故障排查
+
+| 现象 | 先检查 |
+| --- | --- |
+| 没有自定义应用入口 | 对照 [Gemini 要求](https://support.google.com/gemini/answer/17209137?hl=en) 检查个人账号、地区、语言和历史记录设置，在网页版关联 |
+| `/health` 正常但无法关联 | 确认版本为 2.1.0，检查 `/mcp` 及 OAuth 发现文档。旧单机地址迁移后会返回 404。未授权的 MCP POST 返回 401 属于正常行为 |
+| 503 | 核对设备表、签名密钥、授权口令和 Worker 的 `DEVICE_HUB` 绑定。部分新配置缺失时服务会拒绝请求 |
+| 设备离线或关闭码 1006 | 确认 Mac 醒着、Agent 正在运行、代理可用、设备名和配对摘要匹配 |
+| 关闭码 4000 | 同一设备身份被新连接替换，旧 Agent 停止抢连。不要把一台电脑的配置复制到另一台 |
+| 看得到项目但无法派单 | 检查 `allowCoder`、Git 仓库根路径、CLI 路径和登录状态，确认 Agent 已按新配置重启 |
+| 没有通知 | 检查 macOS 通知权限。后台响铃字符可能只写进日志。回原对话要求查一次即可 |
+| 派单没拿到任务号 | 用原设备和 `request_id` 查一次。查不到再看 `active_jobs` 和 `recent_jobs`。不要换号重发 |
+
+### 忘记授权口令
+
+先检查自己的密码管理器。Cloudflare 控制台和 Wrangler 不能显示已设置的 Secret 明文。确认 Worker 名称后执行下面这条命令，在交互提示中输入新口令并安全保存。
+
+```sh
+(cd worker && npx wrangler secret put OAUTH_PIN)
+```
+
+所有账号下次授权时都要用新口令。15 分钟内连续输错 5 次会临时锁定 15 分钟。更改 PIN 不会撤销已签发的访问令牌。需要让全部已有授权失效时，才更换签名密钥，并让所有账号重新关联。
+
+### 任务状态未知
+
+先核对原机的进程、当前 Git 状态和执行记录。确认其他任务已结束，停止本机 Agent，确认原任务及子进程、外部 App 均已停止写入。只有此时才运行 `node agent/handoff.mjs reconcile <job_id> --confirm-stopped`，再重新启动 Agent。命令只核对遗留的 `running` 或 `unknown` 任务，不会杀进程或判定验收通过。若提示锁归属不符，保留现场核查，不要直接删除锁文件。

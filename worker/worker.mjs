@@ -45,6 +45,89 @@ const instructions = [
   '按真实测试结果和 Git diff 审核。需要完整差异时，按文件路径调用 git_inspect。',
   '关于项目工具回传过多的提醒，只在收到 context_hint 时，在该轮答复末尾转述一次。',
 ].join(' ');
+const multiInfo = { ...serverInfo, version: '2.1.0' };
+// 2.0 Agent 会忽略只读模式，同时隔离子协议和已有连接。
+const agentProtocol = 'mini-mcp-v2.1';
+const multiInstructions = [
+  'Gemini 网页只负责规划、派单和审查，给出目标和验收依据，不写或转交整段代码。未经用户明确授权不得派单，禁止自动提交、推送或发布。',
+  '先用空参数 repo_list 查设备及在线状态，再按用户指定的 device 查该电脑的项目。新对话先确认设备，同一对话沿用明确选择。严禁猜测设备、自动切换设备或引擎、跨设备重试。',
+  '每次项目调用都传原样的 device。查看 map_file、active_jobs、recent_jobs 和 git_inspect 的分支与已有改动。用 code_search 定位，file_read 分段读必要行，保护已有工作。',
+  '派单前与用户确认开发契约。用 task 写明目标，contract 写清范围、约束、验收标准和验证要求，实施时列出目标文件与验证命令。按授权选 mode，research 只读调研，critique 只读挑刺，implement 实施或返工，review 独立只读审查。',
+  '返工说明实测差距，优先复用同设备、项目、引擎的实施 resume_id。独立 review 开新会话，不传 resume_id。按验收标准核对真实测试结果与 Git diff，必要时按文件用 git_inspect 核实。区分已验证、未验证和阻塞。',
+  '用户指定 Codex 模型、推理或速度时，分别传 model、reasoning_effort、service_tier。推理和速度未指定时分别默认 high 和 ultrafast。',
+  '每次新派单生成唯一且不含敏感信息的 request_id，原请求重试必须保留原号和参数，返工或变更任务用新号。coder_start 返回后立刻回复设备、项目、request_id 和 job_id 或错误并结束本轮，严禁同轮查单或轮询。',
+  '超时、断连或状态未知时禁止盲目重派。等用户要求查进度或告知完成后，在原设备只调用一次 coder_check，传 job_id 或 request_id 二选一。running 即回复并结束，不自动重试。查无记录时核对原项目 active_jobs 和 recent_jobs。仅按用户要求用原设备和 job_id 调用 coder_stop，停止不撤销改动。',
+  'needs_decision 时说明分歧、证据和建议，等用户决策。failed、timeout 或 stopped 时报告已发生的改动、验证缺口与下一步。unknown 时请用户在原机核对进程和工作树，确认前禁止继续写入。',
+  '仅当用户明确指定 Antigravity App 接班时，先核实原任务已停止写入，由用户在本机生成交接并手动接班。没有对应 MCP 工具，不自动启动或切换。',
+  '若用户上传视频、音频或大量截图，先总结纯文本要点并提醒用户新开纯文本对话，再在新对话中改代码。关于项目工具回传过多的提醒，只在收到 context_hint 时，在该轮答复末尾转述一次。',
+].join(' ');
+
+const requestId = {
+  type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$',
+  description: '8 至 80 位的唯一请求号，建议用 UUID。原请求重试保持不变，禁止使用凭据。',
+};
+// 超时或掉线时可能尚未经过 Agent 的敏感信息检查，避免把误填的常见令牌写进错误提示。
+const sensitiveId = /\b(?:AIza[\w-]{35}\b|sk-[\w-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AKIA[A-Z0-9]{16}\b)/;
+const mode = choice(['research', 'critique', 'implement', 'review'], '调研、挑刺和独立审查只读，实施和返工用 implement。');
+const nonblank = { type: 'string', pattern: /\S/.source };
+const contract = { ...nonblank, maxLength: 3000, description: '开发约定，写清范围、约束、验收标准与验证要求。' };
+
+function deviceTools(devices) {
+  const device = choice([...devices.keys()], '用户指定的设备名，区分大小写。空参数 repo_list 可查在线状态。');
+  return TOOLS.map(({ name, description, inputSchema }) => {
+    const properties = { device, ...inputSchema.properties };
+    if (name === 'repo_list') return tool(name, '不传参数列出设备，传 device 列项目，再传 project 查看目录与任务', properties);
+    if (name === 'coder_start') {
+      return tool(name, '用户明确授权后按约定模式异步派单。返回后结束本轮，严禁轮询。',
+        { ...properties, project: nonblank, task: nonblank, request_id: requestId, mode, contract },
+        ['device', ...inputSchema.required, 'request_id', 'mode']);
+    }
+    if (name === 'coder_check') {
+      const check = tool(name, '在原设备查询一次状态、脱敏日志和实际改动。job_id 和 request_id 必须二选一。',
+        { ...properties, job_id: nonblank, request_id: requestId }, ['device']);
+      check.inputSchema.oneOf = [{ required: ['job_id'] }, { required: ['request_id'] }];
+      return check;
+    }
+    if (name === 'coder_stop') properties.job_id = nonblank;
+    return tool(name, description, properties, ['device', ...inputSchema.required]);
+  });
+}
+
+// 多设备模式只存 Agent 随机密钥的 SHA-256。换密钥后旧连接不会再收到新请求。
+function registry(env) {
+  if (env.DEVICE_REGISTRY === undefined && env.OAUTH_SIGNING_KEY === undefined) return null;
+  if (typeof env.OAUTH_SIGNING_KEY !== 'string' || env.OAUTH_SIGNING_KEY.trim().length < 32
+      || [env.DEFAULT_DEVICE_TOKEN, env.AGENT_KEY, env.OAUTH_PIN].includes(env.OAUTH_SIGNING_KEY)) throw new Error();
+  return parseDevices(JSON.parse(env.DEVICE_REGISTRY));
+}
+
+export function parseDevices(rows) {
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 16) throw new Error();
+  const devices = new Map();
+  const names = new Set();
+  const hashes = new Set();
+  for (const entry of rows) {
+    const { deviceId, keyHash } = entry;
+    if (Object.keys(entry).length !== 2 || typeof deviceId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(deviceId)
+        || typeof keyHash !== 'string' || !/^[0-9a-f]{64}$/.test(keyHash)
+        || names.has(deviceId.toLowerCase()) || hashes.has(keyHash)) throw new Error();
+    names.add(deviceId.toLowerCase());
+    hashes.add(keyHash);
+    devices.set(deviceId, { keyHash, hub: `multi:2.1:${deviceId}:${keyHash}` });
+  }
+  return devices;
+}
+
+async function deviceStatus(env, devices) {
+  return Promise.all([...devices].map(async ([device, { hub }]) => {
+    try {
+      const reply = await hubPost(env, hub, 'status', {});
+      if (reply.ok) return { device, ...(await reply.json()) };
+    } catch {}
+    return { device, status: 'unknown' };
+  }));
+}
+
 const empty = (status, headers) => new Response(null, { status, headers });
 const json = (data, status = 200, headers) => Response.json(data, { status, headers });
 const oauthHeaders = { 'cache-control': 'no-store', pragma: 'no-cache' };
@@ -82,13 +165,13 @@ async function mac(secret, kind, message) {
 
 async function sign(env, kind, value) {
   const data = base64url(encoder.encode(JSON.stringify(value)));
-  return `${data}.${await mac(env.DEFAULT_DEVICE_TOKEN, kind, data)}`;
+  return `${data}.${await mac(env.OAUTH_SIGNING_KEY ?? env.DEFAULT_DEVICE_TOKEN, kind, data)}`;
 }
 
 async function verify(env, kind, token) {
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{1,12000}\.[A-Za-z0-9_-]{43}$/.test(token)) return null;
   const [data, signature] = token.split('.');
-  if (!await equal(signature, await mac(env.DEFAULT_DEVICE_TOKEN, kind, data))) return null;
+  if (!await equal(signature, await mac(env.OAUTH_SIGNING_KEY ?? env.DEFAULT_DEVICE_TOKEN, kind, data))) return null;
   try {
     return JSON.parse(decoder.decode(unbase64url(data)));
   } catch {
@@ -189,7 +272,7 @@ async function register(request, env, resource) {
   return json({
     client_id: clientId,
     client_id_issued_at: Math.floor(Date.now() / 1000),
-    ...(method !== 'none' ? { client_secret: await mac(env.DEFAULT_DEVICE_TOKEN, 'client-secret', clientId), client_secret_expires_at: 0 } : {}),
+    ...(method !== 'none' ? { client_secret: await mac(env.OAUTH_SIGNING_KEY ?? env.DEFAULT_DEVICE_TOKEN, 'client-secret', clientId), client_secret_expires_at: 0 } : {}),
     redirect_uris: redirects,
     token_endpoint_auth_method: method,
     grant_types: ['authorization_code'],
@@ -296,7 +379,7 @@ async function token(request, env, resource) {
   const credentials = clientCredentials(request, params);
   const client = await verify(env, 'client', credentials?.id);
   if (!client || client.resource !== resource || client.method !== credentials.method
-      || credentials.method !== 'none' && !await equal(credentials.secret, await mac(env.DEFAULT_DEVICE_TOKEN, 'client-secret', credentials.id))) {
+      || credentials.method !== 'none' && !await equal(credentials.secret, await mac(env.OAUTH_SIGNING_KEY ?? env.DEFAULT_DEVICE_TOKEN, 'client-secret', credentials.id))) {
     return oauthError('invalid_client', 401, credentials?.method === 'client_secret_basic' ? { 'www-authenticate': 'Basic' } : {});
   }
   const code = params.get('code') ?? '';
@@ -349,19 +432,23 @@ function keepalive() {
 async function mcpAuthorized(request, env, resource) {
   const match = /^Bearer ([^\s]+)$/i.exec(request.headers.get('authorization') ?? '');
   if (!match) return false;
-  if (await equal(match[1], env.DEFAULT_DEVICE_TOKEN)) return true;
+  if (env.OAUTH_SIGNING_KEY === undefined && await equal(match[1], env.DEFAULT_DEVICE_TOKEN)) return true;
   const access = await verify(env, 'access', match[1]);
   return access?.resource === resource && access.exp > Math.floor(Date.now() / 1000);
 }
 
 function validToolArguments(schema, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
-  return schema.required.every(name => Object.hasOwn(args, name)) && Object.entries(args).every(([name, value]) => {
+  const present = ({ required }) => required.every(name => Object.hasOwn(args, name) && args[name] != null);
+  if (!present(schema) || schema.oneOf && schema.oneOf.filter(present).length !== 1) return false;
+  return Object.entries(args).every(([name, value]) => {
     if (!Object.hasOwn(schema.properties, name)) return false;
     if (value === null) return !schema.required.includes(name);
     const constraint = schema.properties[name];
     if (constraint.enum && !constraint.enum.includes(value)) return false;
-    if (constraint.type !== 'integer') return typeof value === constraint.type;
+    if (constraint.type !== 'integer') return typeof value === constraint.type
+      && (constraint.maxLength === undefined || value.length <= constraint.maxLength)
+      && (!constraint.pattern || new RegExp(constraint.pattern).test(value));
     return Number.isSafeInteger(value) && value >= constraint.minimum
       && (constraint.maximum === undefined || value <= constraint.maximum);
   });
@@ -371,7 +458,7 @@ function toolOutput(value, failed = false) {
   return { content: [{ type: 'text', text: failed ? value : JSON.stringify(value) }], ...(failed ? { isError: true } : {}) };
 }
 
-async function mcp(request, env, resource, metadataUrl) {
+async function mcp(request, env, resource, metadataUrl, devices) {
   const { method } = request;
   if (method === 'HEAD') return empty(200, cors);
   if (method === 'OPTIONS') return empty(204, cors);
@@ -396,47 +483,105 @@ async function mcp(request, env, resource, metadataUrl) {
   if (input.method === 'initialize') {
     const requested = input.params?.protocolVersion;
     const protocolVersion = versions.includes(requested) ? requested : versions[0];
-    return sse(rpcResponse(id, { protocolVersion, capabilities: { tools: {} }, serverInfo, instructions }));
+    return sse(rpcResponse(id, { protocolVersion, capabilities: { tools: {} },
+      serverInfo: devices ? multiInfo : serverInfo, instructions: devices ? multiInstructions : instructions }));
   }
   if (input.method === 'ping') return sse(rpcResponse(id, {}));
-  if (input.method === 'tools/list') return sse(rpcResponse(id, { tools: TOOLS }));
+  const tools = devices ? deviceTools(devices) : TOOLS;
+  if (input.method === 'tools/list') return sse(rpcResponse(id, { tools }));
   if (input.method !== 'tools/call') return sse(rpcError(id, -32601, '方法不存在'));
-  const definition = TOOLS.find(item => item.name === input.params?.name);
+  const definition = tools.find(item => item.name === input.params?.name);
   const args = input.params?.arguments === undefined ? {} : input.params.arguments;
-  if (!definition || !validToolArguments(definition.inputSchema, args)) return sse(rpcError(id, -32602, '未知工具或无效参数'));
+  if (devices && definition && args && typeof args === 'object' && !Array.isArray(args)
+      && !devices.has(args.device) && (definition.name !== 'repo_list' || args.device != null)) {
+    return sse(rpcError(id, -32602, '缺少或无法识别 device。用空参数 repo_list 查设备，确认后再调用。'));
+  }
+  if (!definition || !validToolArguments(definition.inputSchema, args)) {
+    if (devices && definition?.name === 'coder_start') {
+      return sse(rpcError(id, -32602, '请核对 project、task、request_id（8 至 80 位，建议 UUID）、mode（research、critique、implement、review）及可选参数（contract 最多 3000 字）。'));
+    }
+    if (devices && definition?.name === 'coder_check') {
+      return sse(rpcError(id, -32602, '请核对查询参数。job_id 与 request_id 必须提供且只提供一个有效值。'));
+    }
+    return sse(rpcError(id, -32602, '未知工具或无效参数'));
+  }
+  const supplied = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null));
+  const target = devices?.get(supplied.device);
+  if (devices && !target) {
+    if (definition.name !== 'repo_list' || Object.keys(supplied).length) {
+      return sse(rpcError(id, -32602, '请先用空参数 repo_list 查设备，再明确传入 device'));
+    }
+    return sse(rpcResponse(id, toolOutput({ devices: await deviceStatus(env, devices) })));
+  }
+  const failure = message => {
+    if (target) {
+      message = `[${supplied.device}] ${message}`;
+      if (supplied.request_id && sensitiveId.test(supplied.request_id)) {
+        return sse(rpcResponse(id, toolOutput(`[${supplied.device}] request_id 疑似包含凭据，详情已隐藏。请在原机核对任务，勿自动重派。`, true)));
+      }
+      if (supplied.request_id) message += ` request_id=${supplied.request_id}。`;
+      if (definition.name === 'coder_start') {
+        message += '请勿自动重派。等用户要求查询后，在原设备用此 request_id 调用一次 coder_check。';
+      } else if (definition.name === 'coder_check') {
+        message += '请核对原设备和项目的 active_jobs、recent_jobs，勿自动重派。';
+      }
+    }
+    return sse(rpcResponse(id, toolOutput(message, true)));
+  };
   try {
-    const supplied = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null));
-    const reply = await hubPost(env, `device:${env.DEFAULT_DEVICE_ID}`, 'tool', { tool: definition.name, args: supplied });
+    const hub = target ? target.hub : `device:${env.DEFAULT_DEVICE_ID}`;
+    const reply = await hubPost(env, hub, 'tool', { tool: definition.name, args: supplied });
     const output = await reply.json();
-    const errorMessage = typeof output?.error === 'string' ? output.error : '本机 Agent 暂不可用';
-    return sse(rpcResponse(id, Object.hasOwn(output, 'result') ? toolOutput(output.result) : toolOutput(errorMessage, true)));
+    if (target && !reply.ok) {
+      // 传输异常的响应体可能含内部信息，只转述已知故障。
+      if (reply.status === 504) return failure('本机 Agent 工具调用超时，执行状态未知。');
+      if (output?.error === '本机 Agent 未连接') return failure('本机 Agent 未连接，请确认原设备已运行 2.1 Agent。');
+      if (output?.error === '本机 Agent 请求过多') return failure('本机 Agent 请求过多，请稍后再查。');
+      return failure('本机 Agent 连接异常，执行状态未知。');
+    }
+    if (!Object.hasOwn(output, 'result')) {
+      return failure(typeof output.error === 'string' ? output.error : '本机 Agent 暂不可用，执行状态未知。');
+    }
+    if (target && supplied.request_id && (typeof output.result?.job_id !== 'string' || !output.result.job_id.trim()
+        || output.result.request_id !== supplied.request_id)) {
+      return failure('本机 Agent 返回的任务号缺失或请求号不匹配，执行状态未知。');
+    }
+    const result = target ? { ...output.result, device: supplied.device } : output.result;
+    return sse(rpcResponse(id, toolOutput(result)));
   } catch {
-    return sse(rpcResponse(id, toolOutput('本机 Agent 暂不可用', true)));
+    return failure(target ? '本机 Agent 暂不可用，执行状态未知。' : '本机 Agent 暂不可用，执行状态未知，请勿重复派单');
   }
 }
 
-function validConfig(env) {
+function validConfig(env, devices) {
+  if (!env.DEVICE_HUB || typeof env.OAUTH_PIN !== 'string' || !env.OAUTH_PIN.trim() || env.OAUTH_PIN.length > 512) return false;
+  if (devices) return true;
   return typeof env.DEFAULT_DEVICE_ID === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(env.DEFAULT_DEVICE_ID)
     && typeof env.DEFAULT_DEVICE_TOKEN === 'string' && env.DEFAULT_DEVICE_TOKEN.length >= 16
-    && typeof env.AGENT_KEY === 'string' && env.AGENT_KEY.length >= 16
-    && typeof env.OAUTH_PIN === 'string' && env.OAUTH_PIN.length > 0 && env.OAUTH_PIN.length <= 512
-    && Boolean(env.DEVICE_HUB);
+    && typeof env.AGENT_KEY === 'string' && env.AGENT_KEY.length >= 16;
 }
 
 async function route(request, env) {
   const url = new URL(request.url);
   const { pathname, origin } = url;
   const { method } = request;
-  if (pathname === '/health' && method === 'GET') return json({ ok: true, ...serverInfo });
-  const devicePath = `/u/${env.DEFAULT_DEVICE_ID}`;
-  const matchedDevice = pathname === devicePath + '/agent' || pathname === devicePath + '/mcp';
+  let devices;
+  try { devices = registry(env); } catch { return empty(503); }
+  if (pathname === '/health' && method === 'GET') {
+    if (devices && !validConfig(env, devices)) return empty(503);
+    return json({ ok: true, ...(devices ? multiInfo : serverInfo) });
+  }
+  const devicePath = devices ? '' : `/u/${env.DEFAULT_DEVICE_ID}`;
+  const agentId = /^\/u\/([a-zA-Z0-9_-]{1,64})\/agent$/.exec(pathname)?.[1];
+  const agentRoute = devices ? Boolean(agentId) : pathname === devicePath + '/agent';
+  const matchedDevice = agentRoute || pathname === devicePath + '/mcp';
   const metadataPath = '/.well-known/oauth-protected-resource';
   const matchedMetadata = pathname === metadataPath || pathname === metadataPath + devicePath + '/mcp';
   const matchedOAuthMetadata = pathname === '/.well-known/oauth-authorization-server' || pathname === '/.well-known/openid-configuration';
   const matchedOAuth = ['/register', '/token', '/authorize'].includes(pathname);
   if (!matchedDevice && !matchedMetadata && !matchedOAuth && !matchedOAuthMetadata) return empty(404);
   if (url.protocol !== 'https:') return empty(400);
-  if (!validConfig(env)) return empty(503);
+  if (!validConfig(env, devices)) return empty(503);
   const resource = origin + devicePath + '/mcp';
   if (matchedMetadata) return method === 'GET' ? json(metadata(origin, resource), 200, cors) : empty(405);
   if (matchedOAuthMetadata) return method === 'GET' ? json(oauthMetadata(origin), 200, cors) : empty(405);
@@ -445,9 +590,21 @@ async function route(request, env) {
     return method === 'GET' || method === 'POST' ? authorize(request, env, url, resource) : empty(405);
   }
   if (pathname === '/token') return method === 'POST' ? token(request, env, resource) : empty(405);
-  if (pathname === devicePath + '/mcp') return mcp(request, env, resource, origin + metadataPath + devicePath + '/mcp');
+  if (pathname === devicePath + '/mcp') return mcp(request, env, resource, origin + metadataPath + devicePath + '/mcp', devices);
 
   if (method !== 'GET' || request.headers.get('upgrade')?.toLowerCase() !== 'websocket') return empty(426);
+  if (devices) {
+    // Node 原生 WebSocket 通过子协议携带凭据。只回显固定协议，密钥不进入 URL 或内部请求。
+    const protocols = request.headers.get('sec-websocket-protocol')?.split(',').map(item => item.trim());
+    const target = devices.get(agentId);
+    if (!target || url.search || protocols?.length !== 2 || protocols[0] !== agentProtocol
+        || !/^auth\.[0-9a-f]{64}$/.test(protocols[1])) return empty(403);
+    const keyHash = hex(new Uint8Array(await hash(protocols[1].slice(5))));
+    if (!await equal(keyHash, target.keyHash)) return empty(403);
+    return stub(env, target.hub).fetch(new Request('https://device-hub.invalid/connect', {
+      headers: { upgrade: 'websocket', 'sec-websocket-protocol': agentProtocol },
+    }));
+  }
   const keys = url.searchParams.getAll('key');
   if (keys.length !== 1 || keys[0].length > 1024 || !await equal(keys[0], env.AGENT_KEY)) return empty(403);
   // 转发升级请求时移除外部 URL 及口令。
@@ -481,7 +638,9 @@ export class DeviceHub {
         try { old.close(4000, '已由新连接替换'); } catch {}
       }
       this.context.acceptWebSocket(server);
-      return new Response(null, { status: 101, webSocket: client });
+      const headers = request.headers.get('sec-websocket-protocol') === agentProtocol
+        ? { 'sec-websocket-protocol': agentProtocol } : {};
+      return new Response(null, { status: 101, webSocket: client, headers });
     }
     if (request.method !== 'POST') return empty(404);
     return this.post(path, request);
@@ -532,6 +691,11 @@ export class DeviceHub {
       });
       return empty(valid ? 204 : 400);
     }
+    if (path === '/status') {
+      if (!this.context.getWebSockets().some(socket => socket.readyState === 1)) return json({ status: 'offline' });
+      const pong = await this.runTool({ probe: true });
+      return json({ status: pong.ok ? 'online' : 'unknown' });
+    }
     if (path === '/tool') return this.runTool(data);
     return empty(404);
   }
@@ -549,7 +713,7 @@ export class DeviceHub {
     });
   }
 
-  runTool({ tool: name, args }) {
+  runTool({ tool: name, args, probe = false }) {
     const socket = this.context.getWebSockets().find(item => item.readyState === 1);
     if (!socket) return json({ error: '本机 Agent 未连接' }, 503);
     if (this.pending.size >= 32) return json({ error: '本机 Agent 请求过多' }, 503);
@@ -560,10 +724,10 @@ export class DeviceHub {
         this.pending.delete(id);
         resolve(json(response, status));
       };
-      const timer = setTimeout(() => finish({ error: '本机 Agent 工具调用超时' }, 504), toolTimeout);
-      this.pending.set(id, { socket, finish });
+      const timer = setTimeout(() => finish({ error: '本机 Agent 工具调用超时' }, 504), probe ? 2500 : toolTimeout);
+      this.pending.set(id, { socket, finish, probe });
       try {
-        socket.send(JSON.stringify({ id, tool: name, args }));
+        socket.send(JSON.stringify(probe ? { type: 'ping', id } : { id, tool: name, args }));
       } catch {
         finish({ error: '本机 Agent 连接已断开' }, 503);
       }
@@ -580,6 +744,10 @@ export class DeviceHub {
     }
     const pending = this.pending.get(message?.id);
     if (!pending || pending.socket !== socket) return;
+    if (pending.probe) {
+      if (message.type === 'pong') pending.finish({}, 200);
+      return;
+    }
     if (Object.hasOwn(message, 'result')) pending.finish({ result: message.result }, 200);
     else {
       const error = typeof message.error === 'string' ? message.error : message.error?.message;
@@ -595,6 +763,7 @@ export class DeviceHub {
 
   webSocketClose(socket) {
     this.cancelSocket(socket);
+    try { socket.close(1000, '已断开'); } catch {}
   }
 
   webSocketError(socket) {

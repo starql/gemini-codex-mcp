@@ -1,178 +1,93 @@
-# Gemini–Codex MCP
+# Gemini Codex MCP
 
-An MCP server that connects Google Gemini to OpenAI Codex on your Mac. Browse allowlisted Git repositories, run coding tasks in the background, and retrieve Git diffs and test results.
+**在 Gemini 网页讨论方案，让 Mac 上的 Codex 改代码、跑测试，再回到同一段对话审查 Git 差异。**
 
-用 Gemini 网页查看 Mac 上的测试仓库，也可以让 Gemini 给本机 Codex 派个小任务。Gemini 连到你的 Cloudflare Worker，Worker 把工具请求转给 Mac 上正在运行的 Agent。项目目录和写权限都在 Mac 上管理。
+A self-hosted MCP server for Google Gemini and OpenAI Codex CLI. Search local Git repositories, run background coding tasks on a chosen Mac, and review the actual changes and command exit codes in Gemini.
 
-**当前是个人试用版。** 已在隔离仓库 `demo` 验过只读、异步派单、查回结果和换对话续跑。先只接没有敏感信息的测试仓库，准备好后再开启写权限。后续接入正式项目之前，仍需补齐一次性写入授权、带身份核验的遗留进程清理，以及 OAuth 签名与静态 Bearer 凭据的隔离。工具会把选中的代码片段、差异和脱敏结果经 Worker 返回 Gemini。
+[下载 v2.1.0 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.1.0/mini-mcp-2.1.0.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
 
-做完改动后，可以用本机的 `ais-handoff` 把同一份 Git 改动和测试结果手动送给 AI Studio 普通 Chat 复审。[Codex–AI Studio Handoff](https://github.com/starql/codex-ai-studio-handoff)
+## 用起来是什么样
 
-## 准备什么
+假设你在家里有一台叫 `desk` 的 Mac，上面有一个叫 `demo` 的 Git 仓库。关联后，在 Gemini 里选中这个自定义应用，分三次说就行。
 
-- 一台 Mac、Node.js **24.5+** 和 Git。现有安装用 Node **24.22.2** 测过。Agent 和 Worker 的源码没有第三方运行依赖，部署时 `npx` 会单独调用 Wrangler。
-- 一个自己的 Cloudflare 账户，一个能在 Gemini 网页添加自定义关联应用的账号。入口、地区和账号条件看 [Gemini 官方说明](https://support.google.com/gemini/answer/17209137)。
-- 本机可用的 Codex CLI 和已登录的 Codex 会话。只读阶段可以先跳过 Codex 登录，开启派单前再确认。
-- `ais-handoff` 提供的共享敏感规则，默认放在 `~/.ai-workbench/rules/sensitive.json`。[查看规则文件](https://github.com/starql/codex-ai-studio-handoff/blob/main/rules/sensitive.json)
+**第一步，先看方案。**
 
-下面的命令按项目放在 `~/GY_Projects/mini-mcp` 编写。**已经部署好的人直接看「第一次在 Gemini 用」和「管理目录」。**
+> 看看 desk 上的 demo。找到加法函数和对应的测试，告诉我还缺哪些边界用例。先别派单。
 
-首次下载时，把两个项目放在同一个父目录，后面的命令就能找到共享规则。已经有任一项目时，只克隆缺少的那个。
+**第二步，确认后才改。**
 
-```sh
-mkdir -p ~/GY_Projects
-git clone https://github.com/starql/gemini-codex-mcp.git ~/GY_Projects/mini-mcp
-git clone https://github.com/starql/codex-ai-studio-handoff.git ~/GY_Projects/ais-handoff
-```
+> 同意。用 implement 模式交给 Codex，只补一条正负数相加为零的测试，运行 node --test。不要提交或推送。拿到任务号就停，别轮询。
 
-## 1. 部署一个独立的 Worker
+**第三步，Mac 提醒完成后再查。**
 
-```sh
-node --version
-git --version
-cd ~/GY_Projects/mini-mcp/worker
-cp -n wrangler.example.toml wrangler.toml
-npx wrangler whoami
-```
+> 查一次刚才的任务。对照实际 diff 和测试结果，告诉我改了什么、哪些检查通过了、还有什么没验证。
 
-如果 Wrangler 提示未登录，手动执行 `npx wrangler login`。打开 `wrangler.toml`，确认 `name` 是独立的测试 Worker 名，比如 `mini-mcp`。`cp -n` 会保留已有文件，所以一定要看一眼实际配置。保留模板里的 `DEVICE_HUB` 绑定和迁移配置。确认名称和账户后，用 `npx wrangler deploy` 做首次部署。已经有这个 Worker 时，可以跳过首次部署。
+任务在 Mac 上运行。你可以关掉 Gemini 页面，但要让 Mac 保持唤醒、联网，且 Agent 正在运行。Agent 会输出终端提示并尝试发送系统通知。**它不会自动唤醒 Gemini**，回来发一句「查」即可。如果派单没有回音，先按原请求号查，别直接再派一遍。
 
-接着在同一个 `worker` 目录依次执行下面四条命令。Wrangler 会提示输入对应值，输入时屏幕上的掩码是正常的。修改 Secret 也会发布 Worker 版本。[Cloudflare Secrets 文档](https://developers.cloudflare.com/workers/configuration/secrets/)
-
-```sh
-npx wrangler secret put DEFAULT_DEVICE_ID
-npx wrangler secret put DEFAULT_DEVICE_TOKEN
-npx wrangler secret put AGENT_KEY
-npx wrangler secret put OAUTH_PIN
-```
-
-| Secret | 填什么，在哪里用 |
-| --- | --- |
-| `DEFAULT_DEVICE_ID` | 设备名，8–64 位字母、数字、下划线或连字符。Mac 的 `deviceId` 和 Gemini 的 MCP 地址要用同一个值。 |
-| `DEFAULT_DEVICE_TOKEN` | 用 `openssl rand -hex 24` 单独生成一个随机值，只保存在 Cloudflare Secret 或你的密码管理器里。现行 Worker 也接受它作为直连凭据，Gemini 网页走 OAuth，无需填这个值。 |
-| `AGENT_KEY` | 再独立生成一个随机值。填入 Cloudflare Secret 和 Mac 配置的 `agentKey`，两边必须完全一致。 |
-| `OAUTH_PIN` | 你自己设置并保存的授权口令。Gemini 跳转至授权网页时，由你手动输入。Mac 配置无需填写。 |
-
-将下方占位域名换成 Wrangler 显示的 Worker 地址。`/health` 返回 `ok: true` 说明 Worker 已上线。它不会检查 Secret 是否配齐，也不会检查 Mac 是否在线。
-
-```sh
-curl -sS https://worker.example.invalid/health
-```
-
-## 2. 配置并启动 Mac Agent
-
-已有 `ais-handoff` 的共享规则就直接用。下面的命令会保留已存在的配置文件和规则。
-
-```sh
-cd ~/GY_Projects/mini-mcp
-mkdir -p ~/.ai-workbench/rules
-cp -n ../ais-handoff/rules/sensitive.json ~/.ai-workbench/rules/sensitive.json
-cp -n config/mini-mcp.example.json ~/.ai-workbench/mini-mcp.json
-chmod 600 ~/.ai-workbench/mini-mcp.json
-nano ~/.ai-workbench/mini-mcp.json
-```
-
-只需要先填这几项：
-
-| 字段 | 怎么填 |
-| --- | --- |
-| `workerUrl` | Worker 的 HTTPS 根地址，形如 `https://worker.example.invalid`。不要追加 `/health`、`/u/…` 或查询参数。 |
-| `deviceId` / `agentKey` | 对应 Worker 的 `DEFAULT_DEVICE_ID` / `AGENT_KEY`。 |
-| `projects.demo.path` | 你的无敏感测试 Git 仓库的绝对路径。测试 Git 状态或派单时，必须填仓库根目录。用 `/Users/...`，JSON 中的 `~` 不会自动展开。 |
-| `projects.demo.allowCoder` | 建议先用 `false` 验证只读；准备试跑派单时改成 `true`，然后重启 Agent。 |
-| `engines.codex.command` | 模板指向 ChatGPT.app 内置的 Codex 二进制。如果这个路径在你机器上不存在，可填 PATH 里的 `codex` 或实际二进制绝对路径。 |
-
-如果没有可以挂载的测试仓库，可以在项目父目录下新建一份完全独立的。复制最后一行打印的绝对路径到 `projects.demo.path`。刚 `git init` 也可以试只读和派单，Git 基线可能显示 `null`。
-
-```sh
-mini_demo="$(mktemp -d "$HOME/GY_Projects/mini-mcp-demo.XXXXXX")"
-git init -b main "$mini_demo"
-printf '# mini-mcp 测试仓库\n' > "$mini_demo/README.md"
-printf '%s\n' "$mini_demo"
-```
-
-启动前先确认 `node --version` 合适。若 Mac 通过本机代理访问 Cloudflare，在启动 Agent 的同一终端设置自己的 `HTTPS_PROXY`（已有就复用），并启用 `NODE_USE_ENV_PROXY=1`。[Node 代理配置说明](https://nodejs.org/api/cli.html#node_use_env_proxy1)
-
-```sh
-cd ~/GY_Projects/mini-mcp
-NODE_USE_ENV_PROXY=1 node agent/agent.mjs
-```
-
-使用 `fnm` 管理 Node 时，也可以用 `NODE_USE_ENV_PROXY=1 fnm exec --using=24.22.2 node agent/agent.mjs`。看到 `mini-mcp Agent 已连接。` 表示 Mac 已连上。这个前台方式需要保持终端和 Mac 在线。要停止按 `Ctrl+C`，先等正在执行的任务结束。若先前用后台方式启动，请先从原启动方式停止旧实例，避免两份 Agent 同时运行。
-
-## 3. 连接 Gemini 并试一次
-
-在 Gemini 网页里打开「设置 → 关联应用」，添加自定义应用。填入以下格式的地址，把域名和设备 ID 换成自己的：
+## 代码跑在哪里
 
 ```text
-https://worker.example.invalid/u/YOUR_DEVICE_ID/mcp
+Gemini 网页或移动端
+        │  MCP / HTTPS + OAuth
+        ▼
+Cloudflare Worker ─── 按设备名转发 ───┬── desk    → 本机 Agent → demo、web
+                                    └── laptop  → 本机 Agent → docs
 ```
 
-地址只包含域名、设备 ID 和 `/mcp`。跳转授权页后填刚才设置的 `OAUTH_PIN`。授权完成后可在对话中用 `@` 选中这个应用。[Gemini 添加自定义应用的步骤](https://support.google.com/gemini/answer/17209137)
+- **Gemini** 读必要的代码片段，整理需求、派单和审查。网页不写整段代码、不轮询是给模型的指引，服务端无法强制网页遵守。
+- **Worker** 提供统一的 `/mcp` 入口。每台 Mac 主动建立加密 WebSocket 连接，不用在路由器上开放入站端口。选中的电脑不在线时，任务不会转给另一台。
+- **Agent** 按本机白名单访问目录，调用这台 Mac 上的 Codex CLI。任务记录留在本机。读出的代码、任务描述、差异和脱敏结果会经 Worker 传输，请只开放允许这样处理的项目。
 
-按这四步做一次小验收：
+本项目内部名称为 `mini-mcp`。Agent 和 Worker 源码只用平台内置能力，部署时使用 Wrangler。Mini MCP 不要求填写 Gemini API Key，也不自动操作浏览器。Gemini、Codex 和 Cloudflare 各自的使用限制仍适用。
 
-1. **先只读。** 发「请用 `repo_list` 查项目，看看 `demo` 的 README 和 Git 状态，给一个小修改方案，先不要派单。」读代码优先用 `code_search` 定位，再用 `file_read` 按行读取。
-2. **同意后派单。** 只试读时保持 `allowCoder: false`。要试修改，改成 `true` 并重启 Agent，然后说「同意，在 `demo` 只改方案提到的文件并运行指定检查。拿到 `job_id` 就结束本轮，不提交或推送。」Gemini 应先回任务号，任务在 Mac 后台继续。结束时 Agent 会输出带响铃字符的提示，并在 macOS 尝试弹出通知。
-3. **完成后查一次。** 回原对话发「查」。查 `coder_check` 的状态、退出码、`last_message` 和实际 Git 差异。成功时默认省略日志，失败或超时默认返回最近 15 行脱敏日志；必要时可显式传 `tail_lines`。自动附带的 diff 有 4,000 字符预算，含 `diff_stat` 概览。要看某个已跟踪文件更长的 diff，用 `git_inspect` 按 `path` 查；新文件看状态清单，再用 `file_read` 读正文。任务若仍在跑，稍后手动查一次即可。
-4. **换对话接着做。** 新对话里说「先用 `repo_list` 查看 `demo` 的 `recent_jobs`，找上一单的 `resume_id`，复用同一项目和引擎继续。」只有 Codex 返回了可提取的会话 ID 才能续跑。收到 `context_hint` 时，可以做完当前步骤再换对话。
+## 从零开始
 
-Mini MCP 按项目统计读文件、搜代码、Git 检查和已结束任务的回传。累计达到 128 KiB 且有至少 12 个不同回传，或达到 256 KiB 且有至少 3 个单条 16 KiB 以上的回传时，会提示一次。同一结果去重。重复查询同一任务时，只补计较大返回相对旧返回多出的字节。项目连续 60 分钟没有此类回传后重新统计。这是工具流量提醒，Gemini 的实际上下文和用量请以 Gemini 为准。
+需要 macOS、Node.js 24.5+、Git、Cloudflare 账户和能添加自定义应用的 Gemini 账号。运行编码任务还需要已登录的 Codex CLI。请先在 [Google 官方说明](https://support.google.com/gemini/answer/17209137?hl=en) 核对账号、地区和语言要求。
 
-应用提供 7 个工具。`repo_list` 列项目或目录，`file_read` 读文件，`code_search` 找代码，`git_inspect` 看 Git，`coder_start` 派单，`coder_check` 查结果，`coder_stop` 停止正在执行的任务。停止任务会保留已经发生的文件改动。默认派单只能修改和验证。需要任务在验收后本地提交时，为项目配置下方的 `commitBranch`。
+1. 下载上面的安装包，解压后保留并排的 `mini-mcp` 和 `ais-handoff` 目录。后者只提供共享脱敏规则与许可证。
+2. 跟着 [安装指南](docs/setup.md) 创建独立 Worker、配对第一台 Mac，并建立一个无敏感数据的测试仓库。
+3. 在 Gemini 网页添加 `https://你的-Worker-域名/mcp`，用你自己设置的授权口令完成关联。地址中不要放密钥。
+4. 先验证只读访问，再把测试项目的 `allowCoder` 改为 `true`，重启 Agent，尝试上面三句话。
 
-### 给这一单选 Codex 模型和档位
+已有单机版或 2.0 的用户请先看 [升级与回退](docs/setup.md#升级与回退)。2.1 的 Worker 和多设备 Agent 需要一起升级。
 
-直接对 Gemini 说「这单用 GPT‑6.2 Sol，推理 High，速度 Ultrafast」，它会把对应值填进 `coder_start` 的 `model`、`reasoning_effort` 和 `service_tier`。不指定时，模型交给 Codex 自己选择，推理默认 `high`，速度默认请求 `ultrafast`。续跑时也可以单独给这一单指定档位。
+> [!IMPORTANT]
+> 同一个入口可以让多个 Gemini 账号分别授权。**每个已授权的账号都可以访问全部已登记设备和它们开放的项目，也能查看或停止其他账号发起的任务。** 设备名只决定请求发到哪里。需要互相隔离时，请分开部署 Worker，使用不同凭据和不同项目白名单。
 
-速度可以选 `standard`（标准）、`fast`（快速）或 `ultrafast`（超快）。超快取决于模型和账号是否支持，消耗额度也可能更高。选的模型没有超快时，可明确指定快速或标准。`coder_start` 和 `coder_check` 的 `codex_options` 记录的是请求值。只有本轮 Codex 用量记录里查到模型时，`coder_check` 才会额外显示实际模型 `model`。
+## 什么时候让 Codex 动手
 
-## 管理目录、权限和进度
+日常小改直接用 `implement` 即可。复杂需求可以先让 Codex 找证据、挑方案里的问题，改完再开一个独立会话评审。
 
-编辑 `~/.ai-workbench/mini-mcp.json`，把示例里的 `docs_test` 条目加到现有的 `projects` 对象里，并保留其他条目。
+| 模式 | 适合说的话 | Codex 权限 |
+| --- | --- | --- |
+| `research` | 找到涉及的入口和现有实现，列出文件位置 | 新会话，只读 |
+| `critique` | 挑这个方案的漏洞，重点看兼容性 | 新会话，只读 |
+| `implement` | 只改确认的文件，运行约定的检查 | 工作区可写，支持同项目续跑 |
+| `review` | 独立对照改动和验收条件找问题，不做修复 | 新会话，只读 |
 
-```json
-{
-  "docs_test": {
-    "path": "/Users/your-name/GY_Projects/docs-test",
-    "allowCoder": false
-  }
-}
-```
+四种模式都会启动 Codex，都要求 `allowCoder: true`。只想让 Gemini 看目录、读代码、搜索或看 Git 时，保持 `false`。开启后，已授权客户端可以发起写入任务。对话中的「等我确认」由模型遵守，不会在 Mac 上再弹一次批准框。
 
-- 条目名就是 Gemini 里说的项目别名。用字母、数字、连字符或下划线，首字符用字母或数字。一个仓库一个条目，方便按项目控制权限。
-- `false` 可以列目录、读文件、搜代码和看 Git，`true` 还允许调用 Codex 做修改和验证。要撤下目录，删掉对应条目。
-- 可选的 `"commitBranch": "codex/example-task"` 允许 Codex 在该项目已检出的指定任务分支上执行本地 `git add` 和 `git commit`。它需要 `allowCoder: true`、支持自定义权限配置的 Codex CLI，以及仓库自有的 `.git` 目录。派单时写清要提交的文件和必须通过的门禁。其他分支使用普通工作区权限。沙盒里的命令仍禁用网络。
-- 保存后重启 Mac Agent，再让 Gemini 跑 `repo_list` 确认。原有 Gemini 连接和 Worker 可以继续用。也可以让本机 Codex 帮你编辑这份 JSON 和重启 Agent。
-- 本地任务记录在 `~/.ai-workbench/run/mini-mcp-jobs.json`，权限为 `0600`，最近保留 50 条。记录含任务元数据、会话绑定和脱敏日志尾部。重启时仍记录为执行中的任务会标成失败。
-- `repo_list({ project })` 和 `git_inspect({ project })` 最多可返回 3 条最近已完成的任务摘要。仓库根目录若有能安全读取的 `PROJECT_MAP.md` 或 `项目活地图.md`，`repo_list` 会给出路径提示，方便新对话找入口。
+## 七个工具
 
-## 卡住了怎么办
-
-| 看到什么 | 先查什么 |
+| 工具 | 用途 |
 | --- | --- |
-| 找不到「自定义」入口或提示必须关联账号 | 用 Gemini 网页，检查登录账号、地区和活动记录设置是否满足官方条件。地址结尾应为 `/mcp`。用页面跳转出来的授权页输入 PIN。 |
-| 忘了授权口令 | 在 `worker` 目录对目标 Worker 重新执行 `npx wrangler secret put OAUTH_PIN` 设置新口令，然后重新连接授权。不要把口令发到聊天里。 |
-| `/health` 正常，Gemini 报 Agent 暂不可用 | 在 Mac 上确认 Agent 出现「已连接」，设备 ID 与 Worker 一致。Mac 睡眠、Agent 停止或本机代理不可用时，Worker 仍可能正常响应 `/health`。 |
-| 连不上或日志反复出现关闭码 `1006` | 检查启动 Agent 的终端是否加载了代理，Node 版本是否正确。`1006` 只表示连接异常中断，Worker 地址、设备 ID 或凭据填错也值得排查。若 MCP 路径返回 `503`，检查四个 Secret 和 `DEVICE_HUB` 绑定。 |
-| 提示配置读取失败或缺少共享规则 | 检查 JSON 是否有效、路径是否存在，以及敏感规则是否在 `~/.ai-workbench/rules/sensitive.json`。如果用了 `AI_WORKBENCH_DIR`，规则也要在那个目录下。 |
-| 查不到新目录或不能派单 | 检查 `projects` 的别名和绝对路径，保存后重启 Agent。派单需要 `allowCoder: true`。Git 检查和派单要求路径是仓库根目录。 |
-| 派单没跑起来，或返回 `failed` / `timeout` | 用 `coder_check` 看脱敏错误和日志尾部。检查配置里的 Codex 二进制是否存在、Codex 是否已登录，以及项目验证命令能否在 Mac 运行。一个仓库同时只跑一个 coder 任务。 |
-| 没收到系统通知 | 检查 Mac 通知设置。后台重定向到文件时，响铃字符可能只进日志。确认任务已结束后，可直接在 Gemini 查一次。 |
-| 没拿到 `resume_id` 或新对话续不上 | 让 Gemini 显式看同一个 `project` 的 `recent_jobs`，并确认引擎相同。若上一单没有可用会话 ID，就从项目摘要和当前 Git 状态继续。 |
+| `repo_list` | 空参数看设备。指定设备看项目，再指定项目看目录、正在执行的任务和最近进度 |
+| `code_search` | 用正则定位代码，可限制路径和文件类型 |
+| `file_read` | 按行读文本，默认 150 行，单次最多 1,000 行 |
+| `git_inspect` | 查看当前分支、Git 状态、提交和差异，可按文件缩小范围 |
+| `coder_start` | 异步启动任务，返回任务号 |
+| `coder_check` | 按任务号或请求号查询，拿到摘要、命令退出码和任务结束时的差异 |
+| `coder_stop` | 停止正在运行的任务，保留已发生的改动 |
 
-排障时只分享脱敏后的状态码、关闭码、任务号或工具报错。授权口令、直连 Token、Agent Key 和可能带口令的反连地址留在本机。
+**怎么看结果？** `done` 说明程序正常退出。还要核对实际测试数、退出码和未验证项。若 `workspace_drift` 为 `true`，说明任务结束后工作区又变了，需要对当前版本重新确认。详见 [查单和验收](docs/operations.md#查单和验收)。
 
-## 本地自测
+## 常用入口
 
-在 mini-mcp 项目目录，用同一个 Node 版本运行：
+- [增加项目、电脑或 Gemini 账号](docs/operations.md#管理项目设备和账号)
+- [设置 Mac 登录后自动启动](docs/operations.md#登录后自动启动)
+- [控制回传长度、选择模型和档位](docs/operations.md#派单参数和额度)
+- [手动交给 Antigravity App](docs/operations.md#手动交给-antigravity-app)
+- [忘记口令、连不上、任务没回音](docs/operations.md#故障排查)
+- [从源码安装与运行测试](docs/setup.md#从源码安装与运行测试)
 
-```sh
-node --check worker/worker.mjs
-node --check agent/agent.mjs
-node --check test/worker-oauth.test.mjs
-node --check test/agent.test.mjs
-node --test test/*.test.mjs
-```
-
-测试使用内存实现、临时 Git 仓库和模拟 Codex，适合改代码后快速检查。真实 Cloudflare、Gemini 网页授权、Mac 弹窗和 Codex 实际执行，按上面的步骤单独验收。
+如果只需要手动把变更和测试记录交给 AI Studio 普通聊天复审，可以单独使用 [Codex AI Studio Handoff](https://github.com/starql/codex-ai-studio-handoff)。

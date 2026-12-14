@@ -345,3 +345,255 @@ test('Agent 升级只在正确密钥下转发，内部请求不携带密钥', as
   assert.equal((await f.send(agentPath + '?key=' + f.env.AGENT_KEY)).status, 426);
   assert.equal(forwarded, 1);
 });
+
+const digest = text => createHash('sha256').update(text).digest('hex');
+const devices = ['GY', 'Wife'].map(deviceId => ({ deviceId, keyHash: digest(digest('fixture-' + deviceId)) }));
+const hubName = ({ deviceId, keyHash }) => `multi:2.1:${deviceId}:${keyHash}`;
+
+async function multiFixture() {
+  const f = fixture();
+  f.env.DEVICE_REGISTRY = JSON.stringify(devices);
+  f.env.OAUTH_SIGNING_KEY = digest('independent-signing-fixture');
+  const target = { resource: origin + '/mcp' };
+  const client = await (await f.register()).json();
+  const issued = await authorizedCode(f, client, target);
+  const token = await f.post('/token', exchangeFields(client, issued.searchParams.get('code'), target));
+  const access = (await token.json()).access_token;
+  const invoke = (method, params = {}, credential = access) => f.send('/mcp', {
+    method: 'POST', headers: { authorization: 'Bearer ' + credential },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const call = async (name, args) => sse(await invoke('tools/call', { name, arguments: args }));
+  return { ...f, call, invoke };
+}
+
+const content = response => JSON.parse(response.result.content[0].text);
+
+test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公开 7 个工具与可选设备名', async () => {
+  const f = await multiFixture();
+  assert.equal((await f.send(endpoint, { method: 'HEAD' })).status, 404);
+  for (const key of [f.env.DEFAULT_DEVICE_TOKEN, f.env.OAUTH_SIGNING_KEY, f.env.AGENT_KEY]) {
+    assert.equal((await f.invoke('tools/list', {}, key)).status, 401);
+  }
+  assert.equal((await (await f.send('/.well-known/oauth-protected-resource/mcp')).json()).resource, origin + '/mcp');
+  const init = (await sse(await f.invoke('initialize'))).result;
+  assert.match(init.instructions, /设备.*严禁.*猜测.*禁止盲目重派/);
+  assert.match(init.instructions, /Gemini 网页.*整段代码.*明确授权.*禁止自动提交、推送/);
+  assert.match(init.instructions, /契约.*task.*contract.*验收标准.*验证要求/);
+  assert.match(init.instructions, /research 只读调研.*critique 只读挑刺.*implement 实施或返工.*review 独立只读审查/);
+  assert.match(init.instructions, /独立 review 开新会话.*不传 resume_id/);
+  assert.match(init.instructions, /自动切换设备或引擎.*request_id.*严禁同轮查单或轮询.*原设备只调用一次 coder_check/);
+  assert.match(init.instructions, /needs_decision.*用户决策.*unknown.*核对进程和工作树/);
+  assert.match(init.instructions, /仅当用户明确指定 Antigravity App.*本机生成交接.*手动接班.*没有对应 MCP 工具/);
+  assert.equal(init.serverInfo.version, '2.1.0');
+  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.1.0' });
+  const { tools } = (await sse(await f.invoke('tools/list'))).result;
+  assert.equal(tools.length, 7);
+  for (const { name, inputSchema } of tools) {
+    assert.deepEqual(inputSchema.properties.device.enum, ['GY', 'Wife']);
+    assert.equal(inputSchema.required.includes('device'), name !== 'repo_list');
+  }
+  assert.deepEqual(tools.map(item => item.name), TOOLS.map(item => item.name));
+  const schema = name => tools.find(item => item.name === name).inputSchema;
+  assert.deepEqual(schema('coder_start').required, ['device', 'project', 'task', 'request_id', 'mode']);
+  assert.deepEqual(schema('coder_start').properties.mode.enum, ['research', 'critique', 'implement', 'review']);
+  assert.equal(schema('coder_start').properties.contract.maxLength, 3000);
+  assert.equal(schema('coder_start').properties.request_id.pattern, '^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$');
+  assert.deepEqual(schema('coder_check').oneOf, [{ required: ['job_id'] }, { required: ['request_id'] }]);
+  assert.deepEqual(schema('coder_stop').required, ['device', 'job_id']);
+  assert.ok(!JSON.stringify(tools).includes(devices[0].keyHash));
+  delete f.env.DEFAULT_DEVICE_TOKEN;
+  delete f.env.AGENT_KEY;
+  delete f.env.DEFAULT_DEVICE_ID;
+  assert.equal((await f.invoke('ping')).status, 200);
+});
+
+test('设备表拒绝重名、重复密钥、不完整配置、空表及明文多余字段，绝不回退旧模式', async () => {
+  const f = fixture();
+  f.env.OAUTH_SIGNING_KEY = digest('fixture-independent');
+  const [a,b] = devices;
+  for (const rows of [undefined, [], null, [a, { ...b, deviceId: 'gy' }], [a, { ...b, keyHash: a.keyHash }],
+    [{ ...a, deviceId: 'a/b' }], [{ ...a, keyHash: 'bad' }], [{ ...a, agentKey: 'fixture' }]]) {
+    f.env.DEVICE_REGISTRY = JSON.stringify(rows);
+    assert.equal((await f.send('/mcp', { method: 'HEAD' })).status, 503);
+    assert.equal((await f.send(endpoint, { method: 'HEAD' })).status, 503);
+  }
+  f.env.DEVICE_REGISTRY = JSON.stringify(devices);
+  delete f.env.OAUTH_SIGNING_KEY;
+  assert.equal((await f.send('/health')).status, 503);
+});
+
+test('每台 Agent 只能用自己的密钥反连，旧 URL 密钥拒绝，向内部仅转协议名', async () => {
+  const f = await multiFixture();
+  const seen = [];
+  for (const target of devices) {
+    f.hub(hubName(target)).instance.fetch = request => {
+      seen.push(target.deviceId);
+      assert.equal(new URL(request.url).search, '');
+      assert.equal(request.headers.get('sec-websocket-protocol'), 'mini-mcp-v2.1');
+      assert.equal(request.headers.get('authorization'), null);
+      return new Response(null, { status: 204 });
+    };
+  }
+  const join = (name, proof, query = '', protocol = 'mini-mcp-v2.1') => f.send('/u/' + name + '/agent' + query, {
+    headers: { upgrade: 'websocket', authorization: 'no-forward', 'sec-websocket-protocol': protocol + ', auth.' + proof },
+  });
+  for (const { deviceId, keyHash } of devices) {
+    const key = digest('fixture-' + deviceId);
+    assert.equal((await join(deviceId, key)).status, 204);
+    assert.equal((await join(deviceId, keyHash)).status, 403);
+    assert.equal((await join(deviceId, key, '', 'mini-mcp-v2')).status, 403);
+    assert.equal((await join(deviceId, key, '?key=legacy')).status, 403);
+  }
+  assert.equal((await join('GY', digest('fixture-Wife'))).status, 403);
+  assert.deepEqual(seen, ['GY', 'Wife']);
+});
+
+test('同名项目并行路由、状态探测、查停与掉线都限定原设备，缺省和错误设备不转发', async () => {
+  const f = await multiFixture();
+  const events = [];
+  const base = { project: 'demo', task: 'mock', request_id: 'mock-request', mode: 'research' };
+  for (const target of devices) {
+    const { instance, sockets } = f.hub(hubName(target));
+    sockets.push({
+      readyState: 1,
+      send(raw) {
+        const { id, type, tool, args } = JSON.parse(raw);
+        if (type === 'ping') return instance.webSocketMessage(this, JSON.stringify({ id, type: 'pong' }));
+        events.push([target.deviceId, tool, args.device, args.project ?? args.job_id ?? args.request_id]);
+        const result = { device: 'untrusted', source: target.deviceId, job_id: target.deviceId + '-job', request_id: base.request_id };
+        instance.webSocketMessage(this, JSON.stringify({ id, result }));
+      },
+    });
+  }
+  assert.deepEqual(content(await f.call('repo_list', {})).devices,
+    devices.map(({ deviceId }) => ({ device: deviceId, status: 'online' })));
+  for (const device of [undefined, null, 'gy', 'Nobody', '']) {
+    for (const [name, args] of [['repo_list', { project: 'demo' }], ['file_read', { project: 'demo', path: 'a' }],
+      ['coder_start', base], ['coder_check', { job_id: 'a' }], ['coder_stop', { job_id: 'b' }]]) {
+      assert.equal((await f.call(name, { ...args, device })).error.code, -32602);
+    }
+  }
+  assert.equal(events.length, 0);
+  await Promise.all(devices.map(async ({ deviceId: device }) => {
+    const start = await f.call('coder_start', { device, ...base, model: null });
+    assert.deepEqual(content(start), { device, source: device, job_id: device + '-job', request_id: base.request_id });
+    assert.deepEqual(content(await f.call('coder_check', { device, request_id: base.request_id })), content(start));
+    for (const name of ['coder_check', 'coder_stop']) {
+      assert.equal(content(await f.call(name, { device, job_id: device + '-job' })).source, device);
+    }
+  }));
+  assert.equal(events.length, 8);
+  for (const [sink, tool, device, item] of events) {
+    assert.equal(sink, device);
+    if (item === base.request_id) assert.equal(tool, 'coder_check');
+    else assert.equal(item, tool === 'coder_start' ? 'demo' : device + '-job');
+  }
+  f.hub(hubName(devices[0])).sockets.length = 0;
+  const offline = await f.call('coder_start', { device: 'GY', ...base });
+  assert.equal(offline.result.isError, true);
+  assert.match(offline.result.content[0].text, /GY.*未连接.*request_id=mock-request.*勿自动重派.*coder_check/);
+  assert.equal(events.length, 8);
+  assert.deepEqual(content(await f.call('repo_list', { device: null })).devices,
+    [{ device: 'GY', status: 'offline' }, { device: 'Wife', status: 'online' }]);
+  f.env.DEVICE_REGISTRY = JSON.stringify([devices[0], { ...devices[1], keyHash: digest('rotated') }]);
+  assert.equal(content(await f.call('repo_list', {})).devices[1].status, 'offline');
+});
+
+test('2.1 仅向新连接转发有效契约与模式，查询二选一，可选 null 被移除，停止只认 job_id', async () => {
+  const f = await multiFixture();
+  const device = 'GY';
+  const { instance, sockets } = f.hub(hubName(devices[0]));
+  const old = f.hub('multi:GY:' + devices[0].keyHash);
+  let legacyCalls = 0;
+  old.sockets.push({ readyState: 1, send() { legacyCalls++; throw new Error('旧版连接不应收到请求'); } });
+  assert.equal(content(await f.call('repo_list', {})).devices[0].status, 'offline');
+  const calls = [];
+  sockets.push({
+    readyState: 1,
+    send(raw) {
+      const { id, tool, args } = JSON.parse(raw);
+      calls.push({ tool, args });
+      const result = { job_id: 'job', request_id: args.request_id };
+      instance.webSocketMessage(this, JSON.stringify({ id, result }));
+    },
+  });
+
+  const base = { device, project: 'demo', task: '核实测试覆盖', mode: 'research', request_id: '0a_B-123' };
+  for (const request_id of [null, undefined, '', 'a'.repeat(7), 'a'.repeat(81), 'abc/1234', '-1234567',
+    '_abcdefg', '中文abcdef', 'a1234567 ', 'a1234567\n', 12345678, ['a1234567']]) {
+    assert.equal((await f.call('coder_start', { ...base, request_id })).error.code, -32602);
+    assert.equal((await f.call('coder_check', { device, request_id })).error.code, -32602);
+  }
+  for (const invalid of [{ project: ' ' }, { task: '' }, { mode: undefined }, { mode: null }, { mode: 'write' },
+    { contract: true }, { contract: ' ' }, { contract: '验'.repeat(3001) }, { unknown: null }]) {
+    assert.equal((await f.call('coder_start', { ...base, ...invalid })).error.code, -32602);
+  }
+  for (const invalid of [{}, { job_id: '' }, { job_id: ' ', request_id: null }, { job_id: null, request_id: null },
+    { job_id: 'job', request_id: base.request_id }, { job_id: 'job', request_id: 'bad' }]) {
+    assert.equal((await f.call('coder_check', { device, ...invalid })).error.code, -32602);
+  }
+  for (const invalid of [{ job_id: ' ' }, { request_id: base.request_id }, { job_id: 'job', request_id: base.request_id }]) {
+    assert.equal((await f.call('coder_stop', { device, ...invalid })).error.code, -32602);
+  }
+  assert.deepEqual(calls, []);
+
+  for (const mode of ['research', 'critique', 'implement', 'review']) {
+    const args = mode === 'research' ? base : { ...base, mode, request_id: mode.padEnd(80, '_'), contract: '验'.repeat(3000) };
+    const response = await f.call('coder_start', { contract: null, model: null, resume_id: null, ...args });
+    assert.equal(content(response).request_id, args.request_id);
+    assert.deepEqual(calls.at(-1), { tool: 'coder_start', args });
+  }
+  await f.call('coder_check', { device, request_id: base.request_id, job_id: null, include_diff: false });
+  await f.call('coder_check', { device, request_id: null, job_id: 'job', tail_lines: 0 });
+  assert.deepEqual(calls.slice(4), [
+    { tool: 'coder_check', args: { device, request_id: base.request_id, include_diff: false } },
+    { tool: 'coder_check', args: { device, job_id: 'job', tail_lines: 0 } },
+  ]);
+  assert.equal(legacyCalls, 0);
+});
+
+test('超时、断连、未知响应都保留原请求号且不重发，不泄露输入和内部报错', async t => {
+  const f = await multiFixture();
+  const { instance, sockets } = f.hub(hubName(devices[0]));
+  const args = { device: 'GY', project: 'demo', request_id: 'req-0001', mode: 'implement',
+    task: 'private-task', contract: 'private-contract' };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  sockets.push({
+    readyState: 1,
+    send(raw) {
+      const { id } = JSON.parse(raw);
+      calls++;
+      if (calls === 1) return t.mock.timers.tick(60_000);
+      if (calls === 2) return instance.webSocketError(this);
+      const result = { request_id: 'wrong-id', job_id: 'wrong-job' };
+      instance.webSocketMessage(this, JSON.stringify({ id, result }));
+    },
+    close() {},
+  });
+  const expectUnknown = async pattern => {
+    const { result } = await f.call('coder_start', args);
+    assert.equal(result.isError, true);
+    const text = result.content[0].text;
+    assert.match(text, pattern);
+    assert.match(text, /GY.*状态未知.*request_id=req-0001.*勿自动重派.*原设备.*coder_check/);
+    assert.doesNotMatch(text, /private-task|private-contract|internal-secret|wrong-id|wrong-job/);
+    assert.equal(instance.pending.size, 0);
+  };
+  await expectUnknown(/超时/);
+  await expectUnknown(/连接异常/);
+  await expectUnknown(/请求号不匹配/);
+  assert.equal(calls, 3);
+  instance.fetch = () => { throw new Error('internal-secret'); };
+  await expectUnknown(/不可用/);
+  instance.fetch = () => Response.json({ error: 'internal-secret' }, { status: 502 });
+  await expectUnknown(/连接异常/);
+  const mistaken = await f.call('coder_start', { ...args, request_id: 'sk-' + 'x'.repeat(32) });
+  assert.match(mistaken.result.content[0].text, /疑似包含凭据/);
+  assert.doesNotMatch(mistaken.result.content[0].text, /sk-|internal-secret/);
+  instance.fetch = () => Response.json({ error: '请求号不存在，状态未知。' });
+  const check = await f.call('coder_check', { device: args.device, request_id: args.request_id });
+  assert.equal(check.result.isError, true);
+  assert.match(check.result.content[0].text, /GY.*状态未知.*request_id=req-0001.*active_jobs.*recent_jobs/);
+});
