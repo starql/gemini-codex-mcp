@@ -1,4 +1,4 @@
-# 安装 Gemini Codex MCP 2.1
+# 安装 Gemini Codex MCP 2.2
 
 [返回首页](../README.md) · [日常管理与排障](operations.md)
 
@@ -6,7 +6,7 @@
 
 ## 1. 准备文件
 
-从 [Release](https://github.com/starql/gemini-codex-mcp/releases/tag/v2.1.0) 下载 `mini-mcp-2.1.0.zip` 并解压。GitHub 自动生成的 `Source code` 包不含共享规则，使用源码请先看[源码安装](#从源码安装与运行测试)。
+从 [Release](https://github.com/starql/gemini-codex-mcp/releases/tag/v2.2.0) 下载 `mini-mcp-2.2.0.zip` 并解压。GitHub 自动生成的 `Source code` 包不含共享规则，使用源码请先看[源码安装](#从源码安装与运行测试)。
 
 在终端进入解压后的 `mini-mcp` 目录。下文命令默认从这个目录运行。使用 Node.js 24.5+，本版本用 24.22.2 验证。
 
@@ -85,7 +85,7 @@ curl -fsSI "$worker_url/mcp"
 curl -fsS "$worker_url/.well-known/oauth-authorization-server"
 ```
 
-期望看到版本 `2.1.0`、MCP 入口返回 200，以及 OAuth 发现文档。这里验证的是云端。下一步才把 Mac 连上。
+期望看到版本 `2.2.0`、MCP 入口返回 200，以及 OAuth 发现文档。这里验证的是云端。下一步才把 Mac 连上。
 
 ## 5. 建立只读测试项目
 
@@ -111,22 +111,14 @@ printf '项目绝对路径 %s\n' "$demo"
 )
 ```
 
-应该有 1 条测试通过。复制最后打印的绝对路径，打开本机配置。
+应该有 1 条测试通过。复制最后打印的绝对路径，替换下一行的示例路径。首次安装使用 `demo`，已有同名项目时换一个新别名，以免替换原登记。
 
 ```sh
-nano "$HOME/.ai-workbench/mini-mcp.multi.json"
+node agent/setup.mjs project set demo read "/absolute/path/to/mini-mcp-demo"
+node agent/setup.mjs project list
 ```
 
-只把 `"projects": {}` 这一项的空对象换成下方内容，替换示例路径，保留文件里的其余字段和逗号。路径必须是 Git 仓库根目录的绝对路径，JSON 中的 `~` 不会展开。
-
-```json
-{
-  "demo": {
-    "path": "/absolute/path/to/mini-mcp-demo",
-    "allowCoder": false
-  }
-}
-```
+确认列表中有 `demo`、`read`、`git` 和正确的目录。也可以直接登记普通文件夹，详见[目录与权限管理](operations.md#在本机管理项目权限)。
 
 ## 6. 启动 Agent 并关联 Gemini
 
@@ -152,7 +144,13 @@ https://worker.example.invalid/mcp
 
 先检查配置里的 `engines.codex.command`。默认指向 ChatGPT.app 内置的 Codex CLI，找不到时可填已安装的 `codex` 可执行文件绝对路径。先在本机确认这个 CLI 已登录并可运行。
 
-确认没有在跑的任务，按 Control+C 停掉前台 Agent。把 `demo` 的 `allowCoder` 改为 `true`，保存并重跑第 6 步的启动命令。现在可以试一次写入。
+确认没有在跑的任务，按 Control+C 停掉前台 Agent。执行下面的命令，再重跑第 6 步的启动命令。
+
+```sh
+node agent/setup.mjs project access demo write
+```
+
+请 Gemini 重新查看项目列表，确认 `access` 为 `write`。现在可以试一次写入。
 
 > 在 desk 的 demo 用 implement 模式，只改 add.test.mjs，增加 add(-3, 3) 等于 0 的测试，执行 node --test。不要提交或推送。回复请求号和任务号后结束本轮。
 
@@ -165,7 +163,8 @@ https://worker.example.invalid/mcp
 | 当前版本 | 升级方式 |
 | --- | --- |
 | 单机版，地址有 `/u/设备名/mcp` | 先用第 3 步配一份空白白名单，或执行 `node agent/setup.mjs pair desk --from-current` 复制原配置里的**所有项目权限**。检查白名单，沿用原 `worker/wrangler.toml` 部署新版代码，再做第 4 步。已有 PIN 可保留。停掉旧 Agent，使用新配置启动，在 Gemini 改用 `/mcp` 重新关联。 |
-| 2.0 多设备版 | 保留设备表、签名密钥和本机配置。将 Worker 和每台 Agent 一起升级至 2.1，重新启动 Agent，刷新 Gemini 工具列表。确认 `coder_start` 有 `mode` 和 `request_id`。2.0 的 Agent 不会接收 2.1 的任务。 |
+| 2.0 多设备版 | 保留设备表、签名密钥和本机配置。将 Worker 和每台 Agent 一起升级至 2.2，重新启动 Agent，刷新 Gemini 工具列表。确认 `coder_start` 有 `mode` 和 `request_id`。2.0 的 Agent 不会接收新版任务。 |
+| 2.1 多设备版 | 保留配对和设备表。先检查现有 `allowCoder: true` 路径，普通目录升级后也可派单。只允许 Git 根目录的项目请显式加 `workspace: false`。换用新版 Agent 并重启，已有只读配置继续只读。Worker 协议兼容，更新 Worker 后 Gemini 可获得新版权限说明。 |
 
 多设备版不使用旧版的静态 Bearer 和带密钥的 Agent URL，也不会启用旧配置里的 `commitBranch` 提交权限。升级时不自动导入单机版历史。要退回旧版，先停新版 Agent，恢复对应的 Worker 版本、绑定和凭据，再使用旧配置与原地址。仅删除一部分多设备 Secret 会导致 503。
 

@@ -385,8 +385,10 @@ test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公�
   assert.match(init.instructions, /自动切换设备或引擎.*request_id.*严禁同轮查单或轮询.*原设备只调用一次 coder_check/);
   assert.match(init.instructions, /needs_decision.*用户决策.*unknown.*核对进程和工作树/);
   assert.match(init.instructions, /仅当用户明确指定 Antigravity App.*本机生成交接.*手动接班.*没有对应 MCP 工具/);
-  assert.equal(init.serverInfo.version, '2.1.0');
-  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.1.0' });
+  assert.match(init.instructions, /access.*read 仅浏览.*review.*write.*implement/);
+  assert.match(init.instructions, /workspace=true.*父目录及子目录.*不需要 git init/);
+  assert.equal(init.serverInfo.version, '2.2.0');
+  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.2.0' });
   const { tools } = (await sse(await f.invoke('tools/list'))).result;
   assert.equal(tools.length, 7);
   for (const { name, inputSchema } of tools) {

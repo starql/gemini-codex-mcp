@@ -36,7 +36,12 @@ function releaseMarker(lock, marker) {
   } catch { return false; }
 }
 
-export function acquireWriter(workbench, root, owner, scope = '') {
+export function rootsOverlap(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  return a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep);
+}
+
+export function acquireWriter(workbench, root, owner, scope = '', projects = {}) {
   let lock;
   try {
     const run = path.join(workbench, 'run');
@@ -55,6 +60,27 @@ export function acquireWriter(workbench, root, owner, scope = '') {
   } catch {
     try { fs.rmdirSync(lock); } catch {}
     throw new HandoffError('无法保存项目写锁标记。' + recovery);
+  }
+  // 先占自己的锁，再检查其他已登记的父子目录。并发竞争最多同时拒绝，不会同时放行。
+  try {
+    const actual = fs.realpathSync(root);
+    const hasOther = fs.readdirSync(path.dirname(lock)).some(name => lockName.test(name) && name !== path.basename(lock));
+    for (const { path: dir } of hasOther ? Object.values(projects) : []) {
+      let other;
+      try { other = fs.realpathSync(dir); }
+      catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      if (actual !== other && rootsOverlap(actual, other)
+          && fs.existsSync(writerPath(path.dirname(lock), other))) {
+        throw new HandoffError('父目录或子项目已被任务占用，请等它结束后再派单。');
+      }
+    }
+  } catch (error) {
+    releaseMarker(lock, marker);
+    if (error instanceof HandoffError) throw error;
+    throw new HandoffError('无法核实父子目录的写入占用。');
   }
   let released = false;
   return () => released ||= releaseMarker(lock, marker);
@@ -186,7 +212,7 @@ async function main() {
     if (job.mode !== 'implement' || !project.allowCoder) {
       throw new HandoffError('仅允许在原项目接班有写入授权的 implement 任务。');
     }
-    if (jobs.some(other => other.project_root === project.root
+    if (jobs.some(other => rootsOverlap(other.project_root, project.root)
       && (!terminal.has(other.status) || !Number.isFinite(other.finished_at) || !groupGone(other)))) {
       throw new HandoffError('项目任务或进程组仍在运行，或无法确认已结束，请稍后核实。');
     }
@@ -202,7 +228,7 @@ async function main() {
     } finally { unlock(); }
   }
   const original = source();
-  const release = acquireWriter(home, original.project_root, owner, scope);
+  const release = acquireWriter(home, original.project_root, owner, scope, config.projects);
   let output;
   try {
     const job = source(); // 在占用后重新核实，避免此前读取的状态已过期。

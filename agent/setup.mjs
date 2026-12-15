@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // 配对只生成本机配置和可交给管理员的摘要，不调用 Cloudflare。
+import { directoryMode, projectAccess, projectName } from './projects.mjs';
 import { parseDevices } from '../worker/worker.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -48,14 +49,77 @@ function pair(deviceId, worker) {
   console.log(JSON.stringify({ deviceId, keyHash: createHash('sha256').update(config.agentKey).digest('hex') }));
 }
 
-function paired() {
+function readPair() {
   const stat = fs.lstatSync(configPath);
   if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) throw new Error('请检查 mini-mcp.multi.json 文件和 0600 权限。');
-  const config = read(configPath);
+  const raw = fs.readFileSync(configPath, 'utf8');
+  const config = JSON.parse(raw);
   if (config.multiDevice !== true || typeof config.agentKey !== 'string' || !/^[a-f0-9]{64}$/.test(config.agentKey)) {
     throw new Error('本机配对配置无效。');
   }
-  return config;
+  return { config, raw };
+}
+
+const paired = () => readPair().config;
+const projectHelp = '用法 node agent/setup.mjs project list | set 别名 read|review|write 路径 [auto|git|workspace] | access 别名 read|review|write | remove 别名';
+
+function projectCommand([action, alias, access, dir, mode = 'auto', ...extra]) {
+  if (action === 'list' && alias === undefined) {
+    const config = paired();
+    for (const [name, settings] of Object.entries(config.projects)) {
+      let type = 'missing';
+      try {
+        const root = fs.realpathSync(settings.path);
+        if (fs.statSync(root).isDirectory()) type = directoryMode(settings, root) ? 'workspace' : 'git';
+      } catch {}
+      console.log([name, projectAccess(settings), type, settings.path].join('\t'));
+    }
+    return;
+  }
+  const validAccess = ['read', 'review', 'write'].includes(access);
+  const valid = (action === 'remove' && access === undefined)
+    || (action === 'access' && validAccess && dir === undefined)
+    || (action === 'set' && validAccess && dir && ['auto', 'git', 'workspace'].includes(mode));
+  if (!alias || !projectName.test(alias) || extra.length || !valid) throw new Error(projectHelp);
+
+  const lock = configPath + '.lock';
+  try { fs.mkdirSync(lock, { mode: 0o700 }); }
+  catch { throw new Error('配置正在编辑或无法加锁，请先核对项目配置。'); }
+  const temp = path.join(lock, 'mini-mcp.multi.json');
+  try {
+    const { config, raw } = readPair();
+    if (!config.projects || typeof config.projects !== 'object' || Array.isArray(config.projects)) {
+      throw new Error('请先核对 projects 配置。');
+    }
+    if (action !== 'set' && !Object.hasOwn(config.projects, alias)) throw new Error('未找到该项目别名。');
+    if (action === 'remove') {
+      delete config.projects[alias];
+    } else {
+      if (action === 'set') {
+        const root = fs.realpathSync(dir);
+        if (!fs.statSync(root).isDirectory()) throw new Error('请指定已经存在的文件夹。');
+        if (mode === 'git' && !fs.lstatSync(path.join(root, '.git'), { throwIfNoEntry: false })) {
+          throw new Error('指定的路径没有 .git，普通文件夹请用 auto 或 workspace。');
+        }
+        config.projects[alias] = { path: root };
+        if (mode !== 'auto') config.projects[alias].workspace = mode === 'workspace';
+      }
+      const settings = config.projects[alias];
+      settings.allowCoder = access === 'write';
+      if (access === 'review') settings.allowReview = true;
+      else delete settings.allowReview;
+      if (!settings.allowCoder) delete settings.commitBranch;
+      projectAccess(settings);
+    }
+    fs.writeFileSync(temp, JSON.stringify(config, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    if (fs.readFileSync(configPath, 'utf8') !== raw) throw new Error('配置已被其他程序修改，请核对后重试。');
+    fs.renameSync(temp, configPath);
+  } finally {
+    fs.rmSync(temp, { force: true });
+    fs.rmdirSync(lock);
+  }
+  console.log('已更新本机配置。等待任务结束后重启 Agent 生效。');
+  console.log('授权父目录将覆盖整个子树。调低或删除别名后，请检查是否另有上级或同路径授权。');
 }
 
 function registry() {
@@ -98,10 +162,11 @@ function loginPlist() {
 
 try {
   const [cmd, deviceId, worker, ...rest] = process.argv.slice(2);
-  if (cmd === 'pair' && deviceId && worker && !rest.length) pair(deviceId, worker);
+  if (cmd === 'project') projectCommand(process.argv.slice(3));
+  else if (cmd === 'pair' && deviceId && worker && !rest.length) pair(deviceId, worker);
   else if (cmd === 'registry' && deviceId === undefined) registry();
   else if (cmd === 'login-plist' && deviceId === undefined) loginPlist();
-  else throw new Error('用法 node agent/setup.mjs pair 设备名 HTTPS地址或--from-current，或使用 registry / login-plist');
+  else throw new Error('用法 node agent/setup.mjs pair 设备名 HTTPS地址或--from-current，或使用 registry / login-plist。' + projectHelp);
 } catch (error) {
   if (process.argv[2] === 'registry') console.error('设备表无效。每行放一条配对摘要，检查设备名、密钥摘要、重复项和数量（1–16）。');
   else console.error(error.code || error instanceof SyntaxError ? '请检查 Worker 地址、配置文件和目录权限。' : error.message);

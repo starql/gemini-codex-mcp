@@ -7,8 +7,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { directoryMode, projectAccess, projectName } from './projects.mjs';
 import { createEvidence } from './evidence.mjs';
-import { acquireWriter } from './handoff.mjs';
+import { acquireWriter, rootsOverlap } from './handoff.mjs';
 
 const byteLimit = 200 * 1024;
 const gitOutputLimit = 16 * 1024 * 1024;
@@ -110,17 +111,17 @@ export function createReadTools(config, rules) {
     }
   }
   const projects = Object.entries(config.projects).map(([alias, settings]) => {
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(alias) || !plainObject(settings)
-      || typeof settings.path !== 'string' || !settings.path || !path.isAbsolute(settings.path)
-      || (settings.allowCoder !== undefined && typeof settings.allowCoder !== 'boolean')) {
+    if (!projectName.test(alias) || !plainObject(settings)
+      || typeof settings.path !== 'string' || !settings.path || !path.isAbsolute(settings.path)) {
       throw new Error('项目白名单配置无效，项目路径必须为绝对路径。');
     }
-    const { commitBranch } = settings;
+    const access = projectAccess(settings);
+    const { commitBranch, workspace } = settings;
     if (commitBranch !== undefined && (settings.allowCoder !== true || typeof commitBranch !== 'string'
       || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/.test(commitBranch))) {
       throw new Error('commitBranch 需要填写任务分支，并启用 allowCoder。');
     }
-    return [alias, { configuredPath: settings.path, allowCoder: settings.allowCoder === true, commitBranch }];
+    return [alias, { configuredPath: settings.path, access, allowCoder: access === 'write', commitBranch, workspace }];
   });
   const projectMap = new Map(projects);
 
@@ -180,7 +181,10 @@ export function createReadTools(config, rules) {
     // 将白名单路径在守护进程生存期内固定，避免符号链接被换向。
     settings.root ??= root;
     if (settings.root !== root) throw new Error('白名单项目的真实路径已改变，请检查配置并重启。');
-    return { alias, root, allowCoder: settings.allowCoder, commitBranch: settings.commitBranch };
+    return {
+      alias, root, access: settings.access, allowCoder: settings.allowCoder,
+      commitBranch: settings.commitBranch, workspace: directoryMode(settings, root),
+    };
   }
 
   function pathAllowed(relative) {
@@ -277,12 +281,18 @@ export function createReadTools(config, rules) {
 
   function repoList({ project, path: scope, depth } = {}) {
     if (project === undefined) {
-      const engines = Object.keys(config.engines ?? { codex: {} });
+      const configured = coderEngines(config);
+      const engines = Object.keys(configured);
+      const sandboxed = engines.filter(name => configured[name]?.type === 'codex');
       return { projects: projects.map(([alias, settings]) => {
-        let exists = false;
-        try { getProject(alias); exists = true; } catch {}
+        let current;
+        try { current = getProject(alias); } catch {}
+        const available = settings.access === 'review' || current?.workspace
+          ? sandboxed : engines;
         return {
-          alias, exists, allowCoder: settings.allowCoder, engines: settings.allowCoder ? engines : [],
+          alias, exists: !!current, access: settings.access, allowCoder: settings.allowCoder,
+          engines: settings.access === 'read' ? [] : available,
+          ...(current?.workspace ? { workspace: true } : {}),
           ...(!config.multiDevice && settings.commitBranch ? { commitBranch: settings.commitBranch } : {}),
         };
       }) };
@@ -297,7 +307,10 @@ export function createReadTools(config, rules) {
       entries.push({ path: entry.relative, type: entry.stat.isDirectory() ? 'directory' : 'file' });
     }
     const map = mapFile(selected);
-    return { project, path: start.relative || '.', entries, truncated, ...(map ? { map_file: map } : {}) };
+    return {
+      project, path: start.relative || '.', entries, truncated, access: selected.access, allowCoder: selected.allowCoder,
+      ...(selected.workspace ? { workspace: true } : {}), ...(map ? { map_file: map } : {}),
+    };
   }
 
   function fileRead({ project, path: scope, offset, limit } = {}) {
@@ -381,6 +394,12 @@ export function createReadTools(config, rules) {
   function gitInspect({ project, path: scope, include_diff = true, max_diff_chars, log_n } = {}, { compact = false } = {}) {
     const selected = getProject(project);
     const relative = access(selected, scope, { deleted: true }).relative;
+    if (selected.workspace) {
+      return {
+        project, workspace: true, access: selected.access, allowCoder: selected.allowCoder, branch: null, head: null,
+        warning: '目录模式没有统一的 Git 基线。查差异请指定具体子仓库别名。',
+      };
+    }
     const selectedPaths = relative ? [relative] : [];
     const output = args => utf8(git(selected, args));
     const top = output(['rev-parse', '--show-toplevel']).replace(/\n$/, '');
@@ -835,6 +854,7 @@ function engineInvocation(engine, project, resume, options, commitGitDir, readOn
       : ['-s', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=false'];
     const args = ['exec', '--ignore-user-config', '-C', project.root, ...sandbox,
       '-c', 'approval_policy="never"', '--json'];
+    if (project.workspace) args.push('--skip-git-repo-check');
     if (options.model !== undefined) args.push('--model', options.model);
     args.push('-c', `model_reasoning_effort="${options.reasoning_effort}"`,
       '-c', `service_tier="${CODEX_SERVICE_TIERS.get(options.service_tier)}"`);
@@ -904,6 +924,7 @@ const modeInstructions = {
 function coderPrompt(job, task, gitInstruction) {
   return [
     modeInstructions[job.mode], gitInstruction, '严禁读取或发送密钥。不得自行切换引擎、发布或执行范围外操作。',
+    ...(job.workspace ? ['当前是普通目录模式。只处理任务指定的相对路径，遵守各子项目规则，不对父目录执行 git init。按子仓库分别核对并列出改动和验证结果。'] : []),
     '遇到重大分歧请立即停下，最终回复第一行单独写 NEEDS_DECISION，再说明证据和可选方案。',
     '否则先给结论，再给关键依据、变更和实际检查结果。结尾单独一行写“未验证：…”；禁止虚构结果。不要输出整篇源码。',
     job.contract ? '开发契约（目标、范围、约束、验收与测试）\n' + job.contract : '',
@@ -1037,6 +1058,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     return {
       ...(job.request_id ? { request_id: job.request_id } : {}),
       mode: job.mode ?? 'implement',
+      ...(job.workspace ? { workspace: true } : {}),
       job_id: job.job_id, project: job.project, engine: job.engine, status: job.status,
       started_at: new Date(job.started_at).toISOString(), base_head: job.base_head,
       ...(job.codex_options ? { codex_options: job.codex_options } : {}),
@@ -1217,7 +1239,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     model, reasoning_effort: effort, service_tier: tier }) {
     if (closing) throw new Error('本机 Agent 正在停止。');
     const project = getProject(alias);
-    if (!project.allowCoder) throw new Error('该项目未开启 allowCoder。');
+    if (project.access === 'read') throw new Error('项目仅可浏览，未开启 allowCoder 或 allowReview。');
     if (typeof task !== 'string' || !task.trim() || task.length > 256_000) {
       throw new Error('task 需为非空文本，长度最多 256000 字符。');
     }
@@ -1228,8 +1250,10 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
       assertSafe(contract);
     }
     const readOnly = mode !== 'implement';
+    if (!readOnly && !project.allowCoder) throw new Error('该项目只允许只读调研和评审，未授权写入。');
     if (typeof name !== 'string' || !Object.hasOwn(engines, name)) throw new Error('未配置该引擎。');
     const engine = engines[name];
+    if (project.workspace && engine.type !== 'codex') throw new Error('目录模式仅支持 Codex 沙箱。');
     if (readOnly && engine.type !== 'codex') throw new Error('只读模式仅支持有只读沙箱的 Codex 引擎。');
     if (readOnly && requested !== undefined) throw new Error('只读任务须独立发起，不能附带 resume_id。');
     let options;
@@ -1248,7 +1272,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     if (config.multiDevice || requestId !== undefined) {
       const old = lookup(requestId);
       requestHash = createHash('sha256').update(JSON.stringify([
-        project.root, alias, name, mode, task, contract, requested, options,
+        project.root, alias, name, mode, task, contract, requested, options, ...(project.workspace ? [true] : []),
       ])).digest('hex');
       if (old) {
         if (old.request_hash !== requestHash) throw new Error('request_id 已绑定其他任务，拒绝改参重派。');
@@ -1256,16 +1280,17 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
       }
       if (fs.existsSync(receipt(requestId))) throw new Error('请求已登记，详细记录过期或状态未知，禁止重复执行。');
     }
-    const active = [...jobs.values()].find(item => item.project_root === project.root
+    const active = [...jobs.values()].find(item => rootsOverlap(item.project_root, project.root)
       && (item.status === 'running' || processGroupAlive(item.pid)));
-    const uncertain = [...jobs.values()].find(item => item.project_root === project.root && item.status === 'unknown');
+    const uncertain = [...jobs.values()].find(item => rootsOverlap(item.project_root, project.root) && item.status === 'unknown');
     if (uncertain) throw new Error(`项目有结果未知的任务，请先在本机核实并处理，job_id=${uncertain.job_id}`);
     if (active) throw new Error(`项目已有执行中的任务，job_id=${active.job_id}`);
     if (requested !== undefined) {
       if (typeof requested !== 'string' || !SESSION_ID.test(requested)) throw new Error('resume_id 格式无效。');
       const known = [...jobs.values()].some(job => job.resume_id === requested
         && (job.mode ?? 'implement') === mode && job.status !== 'unknown'
-        && job.project_root === project.root && job.project === project.alias && job.engine === name);
+        && job.project_root === project.root && job.project === project.alias && job.engine === name
+        && !!job.workspace === project.workspace);
       if (!known) throw new Error('该会话未绑定到当前项目和引擎。');
     }
     // 基线读取设短截止时间，较大的仓库可以先缩小本地变更后再启动。
@@ -1290,6 +1315,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     const invocation = engineInvocation(engine, project, requested, options, commitGitDir, readOnly);
     const job = {
       job_id: randomUUID(), project: project.alias, project_root: project.root, engine: name, mode,
+      ...(project.workspace ? { workspace: true, base_head: null } : {}),
       ...(requestId ? { request_id: requestId, request_hash: requestHash } : {}),
       ...(contract ? { contract: redactLogs(stripColor(contract)).text } : {}),
       status: 'running', started_at: Date.now(), checks: [],
@@ -1298,15 +1324,25 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
       ...(options ? { codex_options: options } : {}),
     };
     if (requested) job.resume_id = requested;
-    const release = acquireWriter(workbench, project.root, 'codex:' + job.job_id);
+    const release = acquireWriter(workbench, project.root, 'codex:' + job.job_id, '', config.projects);
     let before;
     let child;
     const env = coderEnvironment();
     try {
-      before = evidence.capture(project, Math.max(1, deadline - Date.now()));
-      job.base_head = before.head;
-      job.base_diff = before.fingerprint;
-      if (getProject(alias).root !== project.root) throw new Error('项目路径改变。');
+      if (project.workspace) {
+        if (within(project.root, fs.realpathSync(workbench)) || within(project.root, os.homedir())) {
+          throw new Error('不能将用户主目录或包含 Agent 配置的目录设为开发工作区。');
+        }
+        job.diff_error = '目录模式没有统一的 Git 差异和漂移检测，请按具体子仓库调用 git_inspect 核实。';
+      } else {
+        before = evidence.capture(project, Math.max(1, deadline - Date.now()));
+        job.base_head = before.head;
+        job.base_diff = before.fingerprint;
+      }
+      const current = getProject(alias);
+      if (current.root !== project.root || current.workspace !== project.workspace) {
+        throw new Error('项目路径或 Git 目录状态改变，请重新核对。');
+      }
       makeRoom();
       if (requestId) {
         const file = receipt(requestId);
@@ -1371,17 +1407,19 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
       } else if (job.status === 'done' && /^NEEDS_DECISION(?:\s|$)/.test(job.last_message ?? '')) {
         job.status = 'needs_decision';
       }
-      try {
-        if (job.pid) throw new Error('任务可能仍然写入。');
-        const after = evidence.capture(getProject(alias), 4000);
-        job.final_diff = after.fingerprint;
-        job.git = evidence.finish(before, after, diffBudget);
-        if (readOnly && job.final_diff !== job.base_diff) {
-          job.reason = '只读任务期间工作区发生改变，结果需人工复核。';
-          if (job.status === 'done') job.status = 'needs_decision';
+      if (!job.workspace) {
+        try {
+          if (job.pid) throw new Error('任务可能仍然写入。');
+          const after = evidence.capture(getProject(alias), 4000);
+          job.final_diff = after.fingerprint;
+          job.git = evidence.finish(before, after, diffBudget);
+          if (readOnly && job.final_diff !== job.base_diff) {
+            job.reason = '只读任务期间工作区发生改变，结果需人工复核。';
+            if (job.status === 'done') job.status = 'needs_decision';
+          }
+        } catch {
+          job.diff_error = '未能完整冻结脱敏差异，不能依此判定验收通过。';
         }
-      } catch {
-        job.diff_error = '未能完整冻结脱敏差异，不能依此判定验收通过。';
       }
       before = undefined;
       if (options) {
@@ -1436,6 +1474,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
       if (job.git && includeDiff !== false) result.git = structuredClone(job.git);
       if (!job.git) result.diff_error = job.diff_error ?? '此任务没有冻结的 Git 证据。';
       result.workspace_drift = null;
+      if (job.workspace) result.evidence_incomplete = true;
       if (job.final_diff) {
         result.final_diff = job.final_diff;
         try {

@@ -964,3 +964,142 @@ test('2.1 主进程先退出时等待同组子进程停止，再保存差异和�
   assert.match(result.git.unstaged_diff, /late-write/);
   assert.ok(!fs.readdirSync(path.join(workbench, 'run')).some(name => name.startsWith('mini-mcp-writer-')));
 });
+
+test('显式目录模式可写父目录和非 Git 子目录，只读模式保留沙箱，显式 Git 模式仍需 Git', async t => {
+  const { root, config, workbench, openAgent } = fixture(t, { multiDevice: true, deviceId: 'desk' });
+  const parent = path.join(root, 'parent');
+  fs.mkdirSync(path.join(parent, 'nested'), { recursive: true });
+  const command = path.join(root, 'fake-cli');
+  const trace = path.join(root, 'trace');
+  fs.writeFileSync(command, `#!${process.execPath}
+    import fs from 'node:fs';
+    const args = process.argv.slice(2);
+    let prompt = '';
+    for await (const data of process.stdin) prompt += data;
+    fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ args, prompt, cwd: process.cwd() }));
+    if (args[args.indexOf('-s')+1] === 'workspace-write') {
+      fs.writeFileSync('written.txt','parent');
+      fs.writeFileSync('nested/written.txt','child');
+    }
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));
+  `, { mode: 0o700 });
+  config.engines.codex = { type: 'codex', command };
+  config.projects = {
+    parent: { path: parent, allowCoder: true, workspace: true },
+    plain: { path: parent, allowCoder: true, workspace: false },
+    read: { path: parent, allowCoder: false, workspace: true },
+    forbidden: { path: root, allowCoder: true, workspace: true },
+  };
+  const a = openAgent();
+  const args = { device: 'desk', project: 'parent' };
+  const start = (project, mode = 'implement') => a.call('coder_start', {
+    ...args, project, mode, task: 'only this folder', request_id: 'request-' + project + '-' + mode,
+  });
+  const list = await a.call('repo_list', { device: 'desk' });
+  assert.equal(list.projects[0].workspace, true);
+  assert.equal((await a.call('repo_list', args)).allowCoder, true);
+  assert.equal((await a.call('git_inspect', args)).head, null);
+  await assert.rejects(a.call('git_inspect', { ...args, path: '../outside' }), /越界/);
+  await assert.rejects(start('read'), /allowCoder/);
+  await assert.rejects(start('plain'), /Git/);
+  await assert.rejects(start('forbidden'), /配置/);
+  for (const mode of ['review', 'implement']) {
+    const job = await start('parent', mode);
+    const done = await eventually(() => a.call('coder_check', { device: 'desk', job_id: job.job_id }), v => v.status !== 'running');
+    assert.equal(done.status, 'done');
+    assert.equal(done.base_head, null);
+    assert.equal(done.workspace, true);
+    assert.equal(done.workspace_drift, null);
+    assert.equal(done.evidence_incomplete, true);
+    assert.match(done.diff_error, /子仓库/);
+    assert.equal(done.git, undefined);
+    const { args, prompt, cwd } = JSON.parse(fs.readFileSync(trace));
+    assert.equal(cwd, fs.realpathSync(parent));
+    assert.ok(args.includes('--skip-git-repo-check'));
+    assert.equal(args[args.indexOf('-s') + 1], mode === 'review' ? 'read-only' : 'workspace-write');
+    assert.match(prompt, /不对父目录执行 git init/);
+    if (mode === 'review') assert.ok(!fs.existsSync(path.join(parent, 'written.txt')));
+  }
+  assert.equal(fs.readFileSync(path.join(parent, 'written.txt'), 'utf8'), 'parent');
+  assert.equal(fs.readFileSync(path.join(parent, 'nested/written.txt'), 'utf8'), 'child');
+  assert.ok(!fs.existsSync(path.join(parent, '.git')));
+});
+
+test('父目录任务与已登记子仓库互斥，子仓库独立派单仍有 Git 证据', async t => {
+  const { root, config, workbench, openAgent } = fixture(t, { multiDevice: true, deviceId: 'desk' });
+  const parent = path.join(root, 'workspace');
+  fs.mkdirSync(parent);
+  const repo = repoAt(parent, 'sub');
+  const command = path.join(root, 'cli');
+  fs.writeFileSync(command, `#!${process.execPath}
+    import fs from 'node:fs';
+    let prompt = '';
+    for await (const data of process.stdin) prompt += data;
+    if (prompt.endsWith('hold')) setInterval(() => {}, 1000);
+    else {
+      if (process.argv.includes('--skip-git-repo-check')) process.exit(3);
+      fs.appendFileSync('code.txt', 'child-change');
+    }
+  `, { mode: 0o700 });
+  config.engines.codex = { type: 'codex', command };
+  config.projects = { parent: { path: parent, allowCoder: true }, child: { path: repo, allowCoder: true } };
+  const a = openAgent();
+  const start = (project, counter, task = 'hold') => a.call('coder_start', {
+    device: 'desk', project, mode: 'implement', task, request_id: 'request-' + counter,
+  });
+  for (const [one, two] of [['parent','child'], ['child','parent']]) {
+    const job = await start(one, one);
+    await assert.rejects(start(two, 'blocked-' + two), /执行中/);
+    assert.ok((await a.call('coder_stop', { device: 'desk', job_id: job.job_id })).stopped);
+  }
+  const job = await start('child', 'edit', 'edit');
+  const result = await eventually(() => a.call('coder_check', { device: 'desk', job_id: job.job_id }), v => v.status !== 'running');
+  assert.equal(result.status, 'done');
+  assert.match(result.git.unstaged_diff, /child-change/);
+  assert.equal(result.workspace_drift, false);
+});
+
+test('自动识别普通文件夹，可独立授予只读评审，拒绝写入、续跑和无沙箱引擎', async t => {
+  const { config, openAgent, root, repo } = fixture(t, { multiDevice: true, deviceId: 'desk' });
+  const folder = path.join(root, 'ordinary');
+  fs.mkdirSync(folder);
+  const trace = path.join(root, 'trace');
+  const command = path.join(root, 'cli');
+  fs.writeFileSync(command, `#!${process.execPath}
+    import fs from 'node:fs';
+    for await (const chunk of process.stdin) {}
+    fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify(process.argv.slice(2)));
+  `, { mode: 0o700 });
+  config.engines.codex = { type: 'codex', command };
+  config.projects = {
+    folder: { path: folder, allowReview: true },
+    code: { path: repo, allowCoder: false, allowReview: true },
+    browse: { path: repo },
+  };
+  const a = openAgent();
+  const device = 'desk';
+  const list = await a.call('repo_list', { device });
+  assert.deepEqual(list.projects.map(p => [p.access, p.allowCoder, !!p.workspace, p.engines]), [
+    ['review', false, true, ['codex']], ['review', false, false, ['codex']], ['read', false, false, []],
+  ]);
+  for (const project of ['folder', 'code']) {
+    const start = opts => a.call('coder_start', {
+      device, project, mode: 'review', task: 'read only', request_id: 'request-' + project, ...opts,
+    });
+    assert.equal((await a.call('repo_list', { project, device })).access, 'review');
+    await assert.rejects(start({ mode: 'implement' }), /未授权写入/);
+    await assert.rejects(start({ engine: 'mock' }), /沙箱/);
+    await assert.rejects(start({ resume_id: mockSession }), /resume_id/);
+    assert.equal(fs.existsSync(trace), false);
+    const job = await start({});
+    const done = await eventually(() => a.call('coder_check', { device, job_id: job.job_id }), v => v.status !== 'running');
+    assert.equal(done.status, 'done');
+    const args = JSON.parse(fs.readFileSync(trace));
+    assert.equal(args[args.indexOf('-s') + 1], 'read-only');
+    assert.equal(args.includes('--skip-git-repo-check'), project === 'folder');
+    fs.unlinkSync(trace);
+  }
+  await assert.rejects(a.call('coder_start', {
+    device, project: 'browse', mode: 'research', task: 'check', request_id: 'request-browse',
+  }), /仅可浏览/);
+});

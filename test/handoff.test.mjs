@@ -173,7 +173,7 @@ test('等待决策可接班，两个 CLI 同时 begin 仅一方获得占用，�
 test('Agent 不暴露接班命令，App 占用期间拒绝同仓派单且不登记请求', async t => {
   const { createAgent } = await import('../agent/agent.mjs');
   const { home, config, call, job, files } = fixture(t);
-  config.engines = { mock: { type: 'command', command: process.execPath, args: ['--version'] } };
+  config.engines = { mock: { type: 'codex', command: process.execPath } };
   const agent = createAgent(config, { workbench: home });
   try {
     const device = config.deviceId;
@@ -260,4 +260,22 @@ test('崩溃遗留 running 仍有进程组时不发终止信号，进程退出�
   assert.equal(result.pid, undefined);
   assert.ok(Number.isFinite(result.finished_at));
   assert.equal(call('begin').status, 1);
+});
+
+test('App 与 Agent 交叉占用父子目录时双向拒绝，兄弟目录仍可并行', t => {
+  const { home, repo, files } = fixture(t);
+  const child = path.join(repo, 'part');
+  const sibling = path.join(repo, 'part-2');
+  fs.mkdirSync(child);
+  fs.mkdirSync(sibling);
+  const projects = { all: { path: repo }, a: { path: child }, b: { path: sibling } };
+  const acquire = (dir, type) => acquireWriter(home, dir, type + ':' + randomUUID(), '', projects);
+  const finishApp = acquire(child, 'app');
+  assert.throws(() => acquire(repo, 'codex'), /占用/);
+  assert.ok(acquire(sibling, 'codex')());
+  assert.ok(finishApp());
+  const finishTask = acquire(repo, 'codex');
+  assert.throws(() => acquire(child, 'app'), /占用/);
+  assert.ok(finishTask());
+  assert.equal(files('.lock').length, 0);
 });

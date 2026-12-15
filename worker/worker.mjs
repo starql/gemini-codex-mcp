@@ -45,12 +45,14 @@ const instructions = [
   '按真实测试结果和 Git diff 审核。需要完整差异时，按文件路径调用 git_inspect。',
   '关于项目工具回传过多的提醒，只在收到 context_hint 时，在该轮答复末尾转述一次。',
 ].join(' ');
-const multiInfo = { ...serverInfo, version: '2.1.0' };
+const multiInfo = { ...serverInfo, version: '2.2.0' };
 // 2.0 Agent 会忽略只读模式，同时隔离子协议和已有连接。
 const agentProtocol = 'mini-mcp-v2.1';
 const multiInstructions = [
   'Gemini 网页只负责规划、派单和审查，给出目标和验收依据，不写或转交整段代码。未经用户明确授权不得派单，禁止自动提交、推送或发布。',
   '先用空参数 repo_list 查设备及在线状态，再按用户指定的 device 查该电脑的项目。新对话先确认设备，同一对话沿用明确选择。严禁猜测设备、自动切换设备或引擎、跨设备重试。',
+  '按 repo_list 的 access 判断项目授权。read 仅浏览，review 可调研挑刺和只读评审，write 可用 coder_start 的 implement 写入。旧版没有 access 时按 allowCoder 判断。不得利用其他别名绕过授权。',
+  'workspace=true 代表普通目录，允许按明确范围在父目录及子目录派单，不需要 git init。没有统一 Git 基线不表示没有写权限。按子仓库分别验收，非 Git 文件用 file_read 和实际测试核实。',
   '每次项目调用都传原样的 device。查看 map_file、active_jobs、recent_jobs 和 git_inspect 的分支与已有改动。用 code_search 定位，file_read 分段读必要行，保护已有工作。',
   '派单前与用户确认开发契约。用 task 写明目标，contract 写清范围、约束、验收标准和验证要求，实施时列出目标文件与验证命令。按授权选 mode，research 只读调研，critique 只读挑刺，implement 实施或返工，review 独立只读审查。',
   '返工说明实测差距，优先复用同设备、项目、引擎的实施 resume_id。独立 review 开新会话，不传 resume_id。按验收标准核对真实测试结果与 Git diff，必要时按文件用 git_inspect 核实。区分已验证、未验证和阻塞。',
@@ -535,7 +537,7 @@ async function mcp(request, env, resource, metadataUrl, devices) {
     if (target && !reply.ok) {
       // 传输异常的响应体可能含内部信息，只转述已知故障。
       if (reply.status === 504) return failure('本机 Agent 工具调用超时，执行状态未知。');
-      if (output?.error === '本机 Agent 未连接') return failure('本机 Agent 未连接，请确认原设备已运行 2.1 Agent。');
+      if (output?.error === '本机 Agent 未连接') return failure('本机 Agent 未连接，请确认原设备已运行 2.1 或 2.2 Agent。');
       if (output?.error === '本机 Agent 请求过多') return failure('本机 Agent 请求过多，请稍后再查。');
       return failure('本机 Agent 连接异常，执行状态未知。');
     }

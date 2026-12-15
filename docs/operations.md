@@ -2,29 +2,59 @@
 
 [返回首页](../README.md) · [安装与升级](setup.md)
 
-下文使用 2.1 多设备模式。命令默认在 `mini-mcp` 目录执行。配置和运行记录默认放在 `~/.ai-workbench`，自定义目录时，配对、启动和交接命令都要使用同一个 `AI_WORKBENCH_DIR`。
+下文使用 2.2 多设备模式。命令默认在 `mini-mcp` 目录执行。配置和运行记录默认放在 `~/.ai-workbench`，自定义目录时，配对、启动和交接命令都要使用同一个 `AI_WORKBENCH_DIR`。
 
 ## 管理项目、设备和账号
 
-### 给这台 Mac 增加一个项目
+### 在本机管理项目权限
 
-编辑 `~/.ai-workbench/mini-mcp.multi.json` 的 `projects` 字段。下面是这个字段的示例值，请将路径改为真实绝对路径，并保留需要继续开放的已有条目。
+先完成设备配对。在这台 Mac 的 `mini-mcp` 目录运行。下例假设 `~/Projects` 已存在，别名叫 `work`。
 
-```json
-{
-  "demo": { "path": "/absolute/path/to/demo", "allowCoder": true },
-  "web":  { "path": "/absolute/path/to/web",  "allowCoder": false }
-}
+```sh
+node agent/setup.mjs project set work read "$HOME/Projects"
+node agent/setup.mjs project list
 ```
 
-- 每个 Git 仓库单独登记一个别名。设备名和项目名使用 1–64 位英文字母、数字、连字符或下划线，首位为字母或数字。不要只用大小写区分不同设备。
-- `false` 允许列目录、读文件、搜代码和查看 Git。`true` 还允许启动本机编码引擎。删除整个条目可撤下项目。
-- 确认任务都结束后重启这台 Mac 的 Agent，让 Gemini 查询设备的项目列表。改项目无需重新部署 Worker。
-- 白名单控制 MCP 工具能访问的项目。Codex 读取哪些内容还受其本地环境、沙箱和工具配置影响。不要挂载主目录、凭据目录或包含多个业务仓库的父目录。
+列表每行依次显示别名、权限、目录类型和本机路径。看到 `missing` 时，先检查路径和 Mac 文件访问权限。列表可能包含私人路径，只在本机查看。
+
+| 权限 | Gemini 能做什么 | 本机配置 |
+| --- | --- | --- |
+| `read` | 列目录、读文件、搜索、查看已有 Git 状态，不能派单 | `allowCoder: false` |
+| `review` | 还可让 Codex 做只读调研、挑刺、独立评审 | `allowCoder: false` 和 `allowReview: true` |
+| `write` | 还可让 Codex 在工作区改文件和跑测试 | `allowCoder: true` |
+
+只想改权限，用 `access`。只想取消登记，用 `remove`。下面三行按需选一行执行。
+
+```sh
+node agent/setup.mjs project access work review
+node agent/setup.mjs project access work write
+node agent/setup.mjs project remove work
+```
+
+- `set` 新增或替换一个别名的路径、权限和目录模式，`access` 保留路径和模式，`remove` 不删除目录和文件。设备名和项目别名用 1–64 位英文字母、数字、连字符或下划线，首位为字母或数字。
+- 命令只改本机 `~/.ai-workbench/mini-mcp.multi.json`，原子写入并保持 `0600`。也可以手改其中的 `projects`，路径要写绝对路径。使用自定义工作目录时，注意 `AI_WORKBENCH_DIR` 要与 Agent 一致。
+- **等任务结束，重启这台 Mac 的 Agent 才生效。** 改权限无需部署 Worker。请 Gemini 重新调用 `repo_list` 查看设备的项目列表，用 `access` 核对权限。旧版只看 `allowCoder` 会把评审权限也显示成不可写。
+- 同一个 Worker 的所有已授权账号共享项目权限。Gemini 对话不能修改项目登记。只给允许发送给 Gemini 和本机编码引擎处理的目录授权。
+
+### 需要跨子目录开发时
+
+普通文件夹、单个 Git 仓库、包含多个仓库的父目录都能登记。比如要同时改前端和后端，可以只给共同父目录 `work` 开放写入，再给两个子仓库各加一个别名，用于单独检查差异。
+
+```sh
+node agent/setup.mjs project set work write "$HOME/Projects"
+node agent/setup.mjs project set web read "$HOME/Projects/web" git
+node agent/setup.mjs project set api read "$HOME/Projects/api" git
+```
+
+**父目录的写权限覆盖子目录，包括未单独登记和以后新增的目录。** 上例中的 `web` 和 `api` 只限制通过各自别名发起的操作。通过 `work` 派单仍能改两者。要保护某个子目录，就撤掉覆盖它的父目录写权限，逐个登记需要修改的项目。降低权限或移除别名后，也要检查同一路径是否还有其他授权。
+
+最后一个参数可省略。默认 `auto` 根据根目录是否有 `.git` 文件或文件夹选择模式。指定 `git`（配置中 `workspace: false`）要求 Git 根目录，指定 `workspace`（`workspace: true`）按普通目录处理。Git 元数据损坏时请先修复，不会因 Git 执行报错而自动跳过检查。
+
+普通目录无需 `git init`，用 Codex 沙箱执行，不能把用户主目录或包含 Agent 配置的目录作为普通开发工作区。父子项目不能同时派单。普通目录没有统一的 Git 差异和漂移检测，`workspace_drift: null` 表示无法判断。让 Gemini 分别对 `web` 和 `api` 调用 `git_inspect`，非 Git 文件用 `file_read` 和测试结果核实。单仓开发直接使用仓库别名，可保留任务前后的 Git 证据。
 
 ### 给同一个入口加第二台 Mac
 
-1. 在新电脑准备同版本代码、共享规则和独立 Git 仓库。执行 `node agent/setup.mjs pair laptop https://worker.example.invalid`，地址换成已有 Worker 的根地址。每台电脑必须使用自己的设备名和密钥。
+1. 在新电脑准备同版本代码、共享规则和测试目录。执行 `node agent/setup.mjs pair laptop https://worker.example.invalid`，地址换成已有 Worker 的根地址。每台电脑必须使用自己的设备名和密钥。
 2. 在管理电脑运行 `node agent/setup.mjs registry`，粘贴**所有要保留的设备**的配对摘要，每行一台，回车后按 Control+D。最多 16 台。找不到原摘要时，在原电脑重新执行原配对命令。
 3. 在工具目录执行 `(cd worker && npx wrangler secret put DEVICE_REGISTRY)`，粘贴完整数组。这个操作会替换整张设备表。不要重新生成签名密钥。
 4. 在新电脑配置白名单并启动 Agent。让 Gemini 用空参数 `repo_list` 查看设备。新增设备未出现时，刷新关联应用的工具列表。
@@ -113,18 +143,18 @@ tail -n 5 "$HOME/.ai-workbench/run/mini-mcp-multi.log"
 1. 在原机运行 `node agent/handoff.mjs begin <job_id>`，把占位符换成原任务号。它会占用该仓库，生成权限为 `0600` 的脱敏 Markdown 文件并打印路径。先核对内容，再手动在 App 打开正确的仓库和交接文件。
 2. 确认 App 已彻底停止写入后，用同一任务号运行 `node agent/handoff.mjs end <job_id>`。再请 Gemini 另派只读 `review` 核对当前工作区。
 
-交接命令不会自动启动其他应用。占用期间，共享同一工作目录的 Agent 会拒绝同仓派单，其他编辑器和其他电脑仍可以写文件。交接和恢复命令默认读取多设备配置，可追加 `--config 文件路径`。
+交接命令不会自动启动其他应用。占用期间，共享同一工作目录的 Agent 会拒绝同仓或父子目录派单，其他编辑器和其他电脑仍可以写文件。交接和恢复命令默认读取多设备配置，可追加 `--config 文件路径`。
 
 ## 故障排查
 
 | 现象 | 先检查 |
 | --- | --- |
 | 没有自定义应用入口 | 对照 [Gemini 要求](https://support.google.com/gemini/answer/17209137?hl=en) 检查个人账号、地区、语言和历史记录设置，在网页版关联 |
-| `/health` 正常但无法关联 | 确认版本为 2.1.0，检查 `/mcp` 及 OAuth 发现文档。旧单机地址迁移后会返回 404。未授权的 MCP POST 返回 401 属于正常行为 |
+| `/health` 正常但无法关联 | 确认新部署的版本为 2.2.0，检查 `/mcp` 及 OAuth 发现文档。旧单机地址迁移后会返回 404。未授权的 MCP POST 返回 401 属于正常行为 |
 | 503 | 核对设备表、签名密钥、授权口令和 Worker 的 `DEVICE_HUB` 绑定。部分新配置缺失时服务会拒绝请求 |
 | 设备离线或关闭码 1006 | 确认 Mac 醒着、Agent 正在运行、代理可用、设备名和配对摘要匹配 |
 | 关闭码 4000 | 同一设备身份被新连接替换，旧 Agent 停止抢连。不要把一台电脑的配置复制到另一台 |
-| 看得到项目但无法派单 | 检查 `allowCoder`、Git 仓库根路径、CLI 路径和登录状态，确认 Agent 已按新配置重启 |
+| 看得到项目但无法派单 | 先看 `repo_list` 的 `access`。写入需要 `write` 和 `implement`，普通目录需选择 Codex。再检查路径、CLI 登录状态和 Agent 是否已重启 |
 | 没有通知 | 检查 macOS 通知权限。后台响铃字符可能只写进日志。回原对话要求查一次即可 |
 | 派单没拿到任务号 | 用原设备和 `request_id` 查一次。查不到再看 `active_jobs` 和 `recent_jobs`。不要换号重发 |
 

@@ -2,9 +2,11 @@
 
 **在 Gemini 网页讨论方案，让 Mac 上的 Codex 改代码、跑测试，再回到同一段对话审查 Git 差异。**
 
-A self-hosted MCP server for Google Gemini and OpenAI Codex CLI. Search local Git repositories, run background coding tasks on a chosen Mac, and review the actual changes and command exit codes in Gemini.
+A self-hosted MCP server for Google Gemini and OpenAI Codex CLI. Search local folders and Git repositories, run background coding tasks on a chosen Mac, and review the actual changes and command exit codes in Gemini.
 
-[下载 v2.1.0 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.1.0/mini-mcp-2.1.0.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
+[下载 v2.2.0 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.2.0/mini-mcp-2.2.0.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
+
+**v2.2 支持直接打开普通文件夹或包含多个仓库的父目录。** 你在自己的 Mac 上决定哪些目录可浏览、可派只读评审、可读写开发。无需给父目录初始化 Git。
 
 ## 用起来是什么样
 
@@ -47,12 +49,25 @@ Cloudflare Worker ─── 按设备名转发 ───┬── desk    → �
 1. 下载上面的安装包，解压后保留并排的 `mini-mcp` 和 `ais-handoff` 目录。后者只提供共享脱敏规则与许可证。
 2. 跟着 [安装指南](docs/setup.md) 创建独立 Worker、配对第一台 Mac，并建立一个无敏感数据的测试仓库。
 3. 在 Gemini 网页添加 `https://你的-Worker-域名/mcp`，用你自己设置的授权口令完成关联。地址中不要放密钥。
-4. 先验证只读访问，再把测试项目的 `allowCoder` 改为 `true`，重启 Agent，尝试上面三句话。
+4. 先验证只读访问，再把测试项目改为 `write`，重启 Agent，尝试上面三句话。
 
-已有单机版或 2.0 的用户请先看 [升级与回退](docs/setup.md#升级与回退)。2.1 的 Worker 和多设备 Agent 需要一起升级。
+已有部署请先看 [升级与回退](docs/setup.md#升级与回退)。2.1 的 Worker 可以继续使用，升级本机 Agent 即可管理目录权限。
 
 > [!IMPORTANT]
 > 同一个入口可以让多个 Gemini 账号分别授权。**每个已授权的账号都可以访问全部已登记设备和它们开放的项目，也能查看或停止其他账号发起的任务。** 设备名只决定请求发到哪里。需要互相隔离时，请分开部署 Worker，使用不同凭据和不同项目白名单。
+
+## 谁来决定能不能写
+
+在已配对的 Mac 上，进入 `mini-mcp` 目录。比如你有个 `~/Projects` 文件夹，希望 Gemini 能把里面的开发任务交给 Codex。
+
+```sh
+node agent/setup.mjs project set work write "$HOME/Projects"
+node agent/setup.mjs project list
+```
+
+等任务结束后重启 Agent。让 Gemini 查 `repo_list`，看到 `work` 的 `access` 为 `write` 就可以派单。**给父目录授权会覆盖整个子树**，包括以后新增的目录。只想开放一个项目时，把路径换成那个项目的目录。
+
+想改成只读评审，运行 `node agent/setup.mjs project access work review`。只浏览用 `read`，取消登记用 `node agent/setup.mjs project remove work`。改完同样要重启 Agent。详见 [本机权限管理](docs/operations.md#在本机管理项目权限)。
 
 ## 什么时候让 Codex 动手
 
@@ -65,7 +80,7 @@ Cloudflare Worker ─── 按设备名转发 ───┬── desk    → �
 | `implement` | 只改确认的文件，运行约定的检查 | 工作区可写，支持同项目续跑 |
 | `review` | 独立对照改动和验收条件找问题，不做修复 | 新会话，只读 |
 
-四种模式都会启动 Codex，都要求 `allowCoder: true`。只想让 Gemini 看目录、读代码、搜索或看 Git 时，保持 `false`。开启后，已授权客户端可以发起写入任务。对话中的「等我确认」由模型遵守，不会在 Mac 上再弹一次批准框。
+`read` 禁止派单，`review` 允许三种只读任务，`write` 才能派 `implement`。对话中的「等我确认」由模型遵守，不会在 Mac 上再弹一次批准框。
 
 ## 七个工具
 
@@ -79,7 +94,7 @@ Cloudflare Worker ─── 按设备名转发 ───┬── desk    → �
 | `coder_check` | 按任务号或请求号查询，拿到摘要、命令退出码和任务结束时的差异 |
 | `coder_stop` | 停止正在运行的任务，保留已发生的改动 |
 
-**怎么看结果？** `done` 说明程序正常退出。还要核对实际测试数、退出码和未验证项。若 `workspace_drift` 为 `true`，说明任务结束后工作区又变了，需要对当前版本重新确认。详见 [查单和验收](docs/operations.md#查单和验收)。
+**怎么看结果？** `done` 说明程序正常退出。还要核对实际测试数、退出码和未验证项。若 `workspace_drift` 为 `true`，说明任务结束后工作区又变了，需要对当前版本重新确认。普通目录没有统一的 Git 差异，跨仓改动请按各子仓库分别验收。详见 [查单和验收](docs/operations.md#查单和验收)。
 
 ## 常用入口
 
