@@ -13,6 +13,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
 const choice = (values, description) => ({ type: 'string', enum: values, description });
+const requires = { type: 'string', maxLength: 500, description: '必须已安装的工具名，逗号分隔，如 node,git。只检查 PATH，不执行命令' };
 const integer = (maximum, minimum = 1) => ({ type: 'integer', minimum, ...(maximum ? { maximum } : {}) });
 const tool = (name, description, properties, required = []) => ({
   name, description,
@@ -22,7 +23,7 @@ const tool = (name, description, properties, required = []) => ({
   inputSchema: { type: 'object', properties, required, additionalProperties: false },
 });
 export const TOOLS = [
-  tool('repo_list', '查看允许的项目或目录树', { project: string, path: string, depth: integer(4, 0) }),
+  tool('repo_list', '查看允许的项目或目录树', { project: string, path: string, depth: integer(4, 0), requires }),
   tool('file_read', '按行读取项目文本', { project: string, path: string, offset: integer(), limit: integer(1000) }, ['project', 'path']),
   tool('code_search', '按正则检索项目文本', { project: string, pattern: string, path: string, glob: string, ignore_case: boolean }, ['project', 'pattern']),
   tool('git_inspect', '读取工作区差异或指定 commit 的只读历史补丁；使用 Git 子仓库别名', {
@@ -38,7 +39,7 @@ export const TOOLS = [
     project: string, task: string, engine: string, resume_id: string,
     model: { type: 'string', description: 'Codex 模型 ID，例如 gpt-6.2-sol；省略时由 Codex 选择。' },
     reasoning_effort: choice(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'Codex 推理档位，默认 high。'),
-    service_tier: choice(['standard', 'fast', 'ultrafast'], 'Codex 请求的速度档位，默认 ultrafast；可用档位由模型和账号决定。'),
+    service_tier: choice(['standard', 'fast', 'ultrafast'], 'Codex 请求的速度档位，多设备默认 standard；可用档位由模型和账号决定。'),
   }, ['project', 'task']),
   tool('coder_check', '查询执行状态、脱敏日志和实际改动', { job_id: string, tail_lines: integer(200, 0), include_diff: boolean }, ['job_id']),
   tool('coder_stop', '停止正在执行的代码任务', { job_id: string }, ['job_id']),
@@ -65,12 +66,14 @@ const instructions = [
   '按真实测试结果和 Git diff 审核。需要完整差异时，按文件路径调用 git_inspect。',
   '关于项目工具回传过多的提醒，只在收到 context_hint 时，在该轮答复末尾转述一次。',
 ].join(' ');
-const multiInfo = { ...serverInfo, version: '2.3.1' };
+const multiInfo = { ...serverInfo, version: '2.4.0' };
 // 2.0 Agent 会忽略只读模式，同时隔离子协议和已有连接。
 const agentProtocol = 'mini-mcp-v2.1';
 const multiInstructions = [
   collaboration,
   inspectCommit,
+  '先看 repo_list(project) 的 capabilities。部署、发布、推送一律不允许。普通开发不得混入提交。仅用户要求本地提交时，在具体 Git 仓库核对 git_inspect 和指定文件，确认 local_commit=explicit_files 后单独调用 coder_start(mode=local_commit)，先按项目规则完成测试与检查，task 只写单行提交信息，commit_files 每行一个文件，commit_branch 和 snapshot 来自最新 git_inspect，不传引擎参数、contract 或续跑号。此操作不调用模型。先提交再开发时，查单确认提交成功后才继续。',
+  '验证命令依赖现有工具时用 requires 检查，缺少时说明问题和下一步。按任务需要传 size，实施需要联网时按 capabilities.network 传 network，未指定即离线。普通错误自行排查，涉及授权或验收目标变化才请用户决策。',
   'Gemini 网页只负责规划、派单和审查，给出目标和验收依据，不写或转交整段代码。未经用户明确授权不得派单，禁止自动提交、推送或发布。',
   '先用空参数 repo_list 查设备及在线状态，再按用户指定的 device 查该电脑的项目。新对话先确认设备，同一对话沿用明确选择。严禁猜测设备、自动切换设备或引擎、跨设备重试。',
   '按 repo_list 的 access 判断项目授权。read 仅浏览，review 可调研挑刺和只读评审，write 可用 coder_start 的 implement 写入。旧版没有 access 时按 allowCoder 判断。不得利用其他别名绕过授权。',
@@ -78,7 +81,7 @@ const multiInstructions = [
   '每次项目调用都传原样的 device。查看 map_file、active_jobs、recent_jobs 和 git_inspect 的分支与已有改动。用 code_search 定位，file_read 分段读必要行，保护已有工作。',
   '派单前自行整理完整开发契约给 Codex，无需用户逐条审阅。用 task 写明目标，contract 写清范围、约束、验收标准和验证要求，实施时列出目标文件与验证命令。按授权选 mode，research 只读调研，critique 只读挑刺，implement 实施或返工，review 独立只读审查。',
   '返工说明实测差距，优先复用同设备、项目、引擎的实施 resume_id。独立 review 开新会话，不传 resume_id。按验收标准核对真实测试结果与 Git diff，必要时按文件用 git_inspect 核实。区分已验证、未验证和阻塞。',
-  '用户指定 Codex 模型、推理或速度时，分别传 model、reasoning_effort、service_tier。推理和速度未指定时分别默认 high 和 ultrafast。',
+  '用户指定 Codex 模型、推理或速度时，分别传 model、reasoning_effort、service_tier。未指定时省略，沿用本机配置。',
   '每次新派单生成唯一且不含敏感信息的 request_id，原请求重试必须保留原号和参数，返工或变更任务用新号。coder_start 返回后立刻回复设备、项目、request_id 和 job_id 或错误并结束本轮，严禁同轮查单或轮询。',
   '超时、断连或状态未知时禁止盲目重派。等用户要求查进度或告知完成后，在原设备只调用一次 coder_check，传 job_id 或 request_id 二选一。running 即回复并结束，不自动重试。查无记录时核对原项目 active_jobs 和 recent_jobs。仅按用户要求用原设备和 job_id 调用 coder_stop，停止不撤销改动。',
   'needs_decision 时说明分歧、证据和建议，等用户决策。failed、timeout 或 stopped 时报告已发生的改动、验证缺口与下一步。unknown 时请用户在原机核对进程和工作树，确认前禁止继续写入。',
@@ -92,7 +95,7 @@ const requestId = {
 };
 // 超时或掉线时可能尚未经过 Agent 的敏感信息检查，避免把误填的常见令牌写进错误提示。
 const sensitiveId = /\b(?:AIza[\w-]{35}\b|sk-[\w-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_\w{20,}|AKIA[A-Z0-9]{16}\b)/;
-const mode = choice(['research', 'critique', 'implement', 'review'], '调研、挑刺和独立审查只读，实施和返工用 implement。');
+const mode = choice(['research', 'critique', 'implement', 'review', 'local_commit'], '调研、挑刺和独立审查只读，实施和返工用 implement，指定文件本地提交用 local_commit。');
 const nonblank = { type: 'string', pattern: /\S/.source };
 const contract = { ...nonblank, maxLength: 3000, description: '开发约定，写清范围、约束、验收标准与验证要求。' };
 
@@ -103,7 +106,11 @@ function deviceTools(devices) {
     if (name === 'repo_list') return tool(name, '不传参数列出设备，传 device 列项目，再传 project 查看目录与任务', properties);
     if (name === 'coder_start') {
       return tool(name, '按已有明确授权异步派单，不重复确认，不要求用户审阅技术提示词。返回后结束本轮，严禁轮询。',
-        { ...properties, project: nonblank, task: nonblank, request_id: requestId, mode, contract },
+        { ...properties, project: nonblank, task: nonblank, request_id: requestId, mode, contract, requires,
+          network: choice(['offline','development','test','custom','online'], '仅实施任务按需申请，不超过本机授权'),
+          size: choice(['analysis','small','normal','complex','integration'], '任务规模，自动超时使用'),
+          commit_files: { ...nonblank, maxLength: 8192, description: 'local_commit 专用，相对路径每行一个' },
+          commit_branch: nonblank, snapshot: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
         ['device', ...inputSchema.required, 'request_id', 'mode']);
     }
     if (name === 'coder_check') {
@@ -530,6 +537,12 @@ async function mcp(request, env, resource, metadataUrl, devices) {
     return sse(rpcError(id, -32602, '未知工具或无效参数'));
   }
   const supplied = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null));
+  if (definition.name === 'coder_start') {
+    const fields = ['commit_files', 'commit_branch', 'snapshot'];
+    if (supplied.mode === 'local_commit' ? fields.some(key => !supplied[key]) : fields.some(key => key in supplied)) {
+      return sse(rpcError(id, -32602, '仅 local_commit 需要全部提交参数。'));
+    }
+  }
   const target = devices?.get(supplied.device);
   if (devices && !target) {
     if (definition.name !== 'repo_list' || Object.keys(supplied).length) {
@@ -537,14 +550,14 @@ async function mcp(request, env, resource, metadataUrl, devices) {
     }
     return sse(rpcResponse(id, toolOutput({ devices: await deviceStatus(env, devices) })));
   }
-  const failure = message => {
+  const failure = (message, uncertain = true) => {
     if (target) {
       message = `[${supplied.device}] ${message}`;
       if (supplied.request_id && sensitiveId.test(supplied.request_id)) {
         return sse(rpcResponse(id, toolOutput(`[${supplied.device}] request_id 疑似包含凭据，详情已隐藏。请在原机核对任务，勿自动重派。`, true)));
       }
       if (supplied.request_id) message += ` request_id=${supplied.request_id}。`;
-      if (definition.name === 'coder_start') {
+      if (definition.name === 'coder_start' && uncertain) {
         message += '请勿自动重派。等用户要求查询后，在原设备用此 request_id 调用一次 coder_check。';
       } else if (definition.name === 'coder_check') {
         message += '请核对原设备和项目的 active_jobs、recent_jobs，勿自动重派。';
@@ -564,7 +577,8 @@ async function mcp(request, env, resource, metadataUrl, devices) {
       return failure('本机 Agent 连接异常，执行状态未知。');
     }
     if (!Object.hasOwn(output, 'result')) {
-      return failure(typeof output.error === 'string' ? output.error : '本机 Agent 暂不可用，执行状态未知。');
+      const message = typeof output.error === 'string' ? output.error : '本机 Agent 暂不可用，执行状态未知。';
+      return failure(message, !/未启动模型|未启动任务|任务未启动/.test(message));
     }
     if (definition.name === 'git_inspect' && supplied.view && output.result?.view !== supplied.view) {
       return failure('当前设备未返回所需 Git 视图，请升级本机 Agent 至 2.3。');

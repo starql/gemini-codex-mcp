@@ -4,9 +4,9 @@
 
 A self-hosted MCP server for Google Gemini and OpenAI Codex CLI. Search local folders and Git repositories, run background coding tasks on a chosen Mac, and review the actual changes and command exit codes in Gemini.
 
-[下载 v2.3.1 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.3.1/mini-mcp-2.3.1.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
+[下载 v2.4.0 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.4.0/mini-mcp-2.4.0.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
 
-**v2.3 让 Gemini 直接审查提交、比较分支、逐行追溯代码。** 支持普通目录和多个仓库的共同父目录。 你在自己的 Mac 上决定哪些目录可浏览、可派只读评审、可读写开发。无需给父目录初始化 Git。
+**v2.4 支持派单前检查、指定文件本地提交、按任务联网和自动超时。** 支持普通目录和多个仓库的共同父目录。 你在自己的 Mac 上决定哪些目录可浏览、可派只读评审、可读写开发。无需给父目录初始化 Git。
 
 ## 用起来是什么样
 
@@ -49,7 +49,7 @@ Cloudflare Worker ─── 按设备名转发 ───┬── desk    → �
 1. 下载上面的安装包，解压后保留并排的 `mini-mcp` 和 `ais-handoff` 目录。后者只提供共享脱敏规则与许可证。
 2. 跟着 [安装指南](docs/setup.md) 创建独立 Worker、配对第一台 Mac，并建立一个无敏感数据的测试仓库。
 3. 在 Gemini 网页添加 `https://你的-Worker-域名/mcp`，用你自己设置的授权口令完成关联。地址中不要放密钥。
-4. 先验证只读访问，再把测试项目改为 `write`，重启 Agent，尝试上面三句话。
+4. 先验证只读访问，再把测试项目改为 `write`，尝试上面三句话。
 
 已有部署请先看 [升级与回退](docs/setup.md#升级与回退)。2.1 的 Worker 可以继续使用，升级本机 Agent 即可管理目录权限。
 
@@ -65,9 +65,9 @@ node agent/setup.mjs project set work write "$HOME/Projects"
 node agent/setup.mjs project list
 ```
 
-等任务结束后重启 Agent。让 Gemini 查 `repo_list`，看到 `work` 的 `access` 为 `write` 就可以派单。**给父目录授权会覆盖整个子树**，包括以后新增的目录。只想开放一个项目时，把路径换成那个项目的目录。
+配置在空闲后的下一次项目请求生效。让 Gemini 查 `repo_list`，看到 `work` 的 `access` 为 `write` 就可以派单。**给父目录授权会覆盖整个子树**，包括以后新增的目录。只想开放一个项目时，把路径换成那个项目的目录。
 
-想改成只读评审，运行 `node agent/setup.mjs project access work review`。只浏览用 `read`，取消登记用 `node agent/setup.mjs project remove work`。改完同样要重启 Agent。详见 [本机权限管理](docs/operations.md#在本机管理项目权限)。
+想改成只读评审，运行 `node agent/setup.mjs project access work review`。只浏览用 `read`，取消登记用 `node agent/setup.mjs project remove work`。详见 [本机权限管理](docs/operations.md#在本机管理项目权限)。
 
 ## 派单前要看什么
 
@@ -87,6 +87,17 @@ node agent/setup.mjs project list
 | `review` | 独立对照改动和验收条件找问题，不做修复 | 新会话，只读 |
 
 `read` 禁止派单，`review` 允许三种只读任务，`write` 才能派 `implement`。对话中的「等我确认」由模型遵守，不会在 Mac 上再弹一次批准框。
+
+### 开发联网和本地提交
+
+新项目默认离线，写入权限不包含提交。对一个已登记的 Git 仓库，可按需在 Mac 上执行以下两条独立的命令。
+
+```sh
+node agent/setup.mjs project access demo maintain
+node agent/setup.mjs project network demo development registry.npmjs.org
+```
+
+现在可以说「检查 demo 上次的改动，验收通过后只把 README.md 提交到当前分支，不推送」。本地提交由 Agent 校验后直接调用 Git，不启动模型。所有已授权账号共享这些能力。详见[权限和派单检查](docs/operations.md#派单前检查与本地提交)。
 
 ## 七个工具
 

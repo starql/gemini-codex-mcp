@@ -400,8 +400,8 @@ test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公�
   assert.match(init.instructions, /仅当用户明确指定 Antigravity App.*本机生成交接.*手动接班.*没有对应 MCP 工具/);
   assert.match(init.instructions, /access.*read 仅浏览.*review.*write.*implement/);
   assert.match(init.instructions, /workspace=true.*父目录及子目录.*不需要 git init/);
-  assert.equal(init.serverInfo.version, '2.3.1');
-  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.3.1' });
+  assert.equal(init.serverInfo.version, '2.4.0');
+  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.4.0' });
   const { tools } = (await sse(await f.invoke('tools/list'))).result;
   assert.equal(tools.length, 7);
   for (const { name, inputSchema } of tools) {
@@ -411,7 +411,7 @@ test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公�
   assert.deepEqual(tools.map(item => item.name), TOOLS.map(item => item.name));
   const schema = name => tools.find(item => item.name === name).inputSchema;
   assert.deepEqual(schema('coder_start').required, ['device', 'project', 'task', 'request_id', 'mode']);
-  assert.deepEqual(schema('coder_start').properties.mode.enum, ['research', 'critique', 'implement', 'review']);
+  assert.deepEqual(schema('coder_start').properties.mode.enum, ['research', 'critique', 'implement', 'review', 'local_commit']);
   assert.equal(schema('coder_start').properties.contract.maxLength, 3000);
   assert.equal(schema('coder_start').properties.request_id.pattern, '^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$');
   assert.deepEqual(schema('coder_check').oneOf, [{ required: ['job_id'] }, { required: ['request_id'] }]);
@@ -565,6 +565,13 @@ test('2.1 仅向新连接转发有效契约与模式，查询二选一，可选 
     { tool: 'coder_check', args: { device, request_id: base.request_id, include_diff: false } },
     { tool: 'coder_check', args: { device, job_id: 'job', tail_lines: 0 } },
   ]);
+  const commit = { ...base, mode: 'local_commit', task: 'docs: update', commit_files: 'notes.md', commit_branch: 'topic', snapshot: 'a'.repeat(64) };
+  for (const bad of [{ snapshot: null }, { commit_files: null }, { mode: 'implement' }]) {
+    assert.equal((await f.call('coder_start', { ...commit, ...bad })).error.code, -32602);
+  }
+  assert.equal(calls.length, 6);
+  assert.equal(content(await f.call('coder_start', commit)).request_id, base.request_id);
+  assert.deepEqual(calls.at(-1).args, commit);
   assert.equal(legacyCalls, 0);
 });
 

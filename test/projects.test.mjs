@@ -91,3 +91,41 @@ test('权限配置拒绝歧义，损坏的 Git 标记不降级为普通目录', 
   assert.equal(directoryMode({}, folder), false);
   assert.equal(directoryMode({ workspace: true }, folder), true);
 });
+
+test('维护和网络授权相互独立，降低权限时撤销两项', t => {
+  const { folder, project, config } = fixture(t);
+  fs.mkdirSync(path.join(folder, '.git'));
+  const read = () => JSON.parse(fs.readFileSync(config)).projects.demo;
+  assert.equal(project('set', 'demo', 'maintain', folder).status, 0);
+  assert.equal(read().maintainer, true);
+  assert.notEqual(project('network', 'demo', 'development', '*').status, 0);
+  assert.equal(project('network', 'demo', 'development', 'example.invalid').status, 0);
+  assert.deepEqual(read().domains, ['example.invalid']);
+  assert.equal(project('network', 'demo', 'online').status, 0);
+  assert.equal(read().domains, undefined);
+  assert.equal(project('access', 'demo', 'read').status, 0);
+  assert.equal(read().network, undefined);
+  assert.equal(read().maintainer, undefined);
+});
+
+test('动态超时有上限，固定时长兼容，模型目录不支持时显式回退', async t => {
+  const { timing, modelOptions } = await import('../agent/policy.mjs');
+  const { folder } = fixture(t);
+  assert.deepEqual(timing({}, 'implement', 'complex'), { initial: 3600000, hard: 7200000 });
+  assert.deepEqual(timing({ timeoutMs: 600000 }, 'implement', 'complex'), { initial: 600000, hard: 600000 });
+  assert.equal(timing({ timeoutMs: 'auto' }, 'review').initial, 600000);
+  const prev = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = folder;
+  try {
+    fs.writeFileSync(path.join(folder, 'models_cache.json'), JSON.stringify({ models: [{
+      slug: 'model', supported_reasoning_levels: [{ effort: 'high' }], service_tiers: [{ id: 'priority' }],
+    }] }));
+    const options = modelOptions({}, 'model', 'ultra', 'ultrafast');
+    assert.equal(options.service_tier, 'standard');
+    assert.equal(options.reasoning_effort, 'high');
+    assert.equal(options.adjustment.length, 2);
+  } finally {
+    if (prev === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prev;
+  }
+});

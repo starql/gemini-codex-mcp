@@ -1203,3 +1203,81 @@ test('只读项目支持双点与三点比较、历史文件、逐行来源、�
   await assert.rejects(inspect('compare', { base: 'HEAD~1' }), /分支/);
   assert.equal(git(repo, 'rev-parse', 'HEAD'), start);
 });
+
+test('本地提交只接受已审查的指定文件，旧快照、分支不符、敏感文件和重复请求不写入', async t => {
+  const { repo, config, openAgent } = fixture(t, { multiDevice: true, deviceId: 'desk' });
+  git(repo, 'config', 'user.name', 'Test');
+  git(repo, 'config', 'user.email', 'test@example.invalid');
+  git(repo, 'config', 'commit.gpgSign', 'false');
+  config.projects.demo.maintainer = true;
+  config.engines.codex = { type: 'codex', command: '/not-used' };
+  const agent = openAgent();
+  const target = { project: 'demo', device: 'desk' };
+  const inspect = () => agent.call('git_inspect', target);
+  const start = opts => agent.call('coder_start', { ...target, mode: 'local_commit', task: 'docs: update',
+    commit_branch: 'main', commit_files: 'note.md', request_id: 'commit-001', ...opts });
+  const original = git(repo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'code.txt'), 'unrelated');
+  git(repo, 'add', 'code.txt');
+  fs.writeFileSync(path.join(repo, 'note.md'), 'first');
+  const old = await inspect();
+  fs.writeFileSync(path.join(repo, 'note.md'), 'second');
+  await assert.rejects(start({ snapshot: old.snapshot }), /快照/);
+  const { snapshot } = await inspect();
+  await assert.rejects(start({ snapshot, commit_branch: 'other' }), /分支/);
+  await assert.rejects(start({ snapshot, commit_files: '.env' }), /过滤/);
+  await assert.rejects(start({ snapshot, project: 'other' }), /维护权限/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), original);
+  const job = await start({ snapshot });
+  const done = await eventually(() => agent.call('coder_check', { device: 'desk', job_id: job.job_id }), j => j.status !== 'running');
+  assert.equal(done.status, 'done');
+  assert.equal(done.commit_id, git(repo, 'rev-parse', 'HEAD'));
+  assert.equal(git(repo, 'show', '--format=', '--name-only', 'HEAD'), 'note.md');
+  assert.equal(git(repo, 'diff', '--cached', '--name-only'), 'code.txt');
+  assert.equal((await start({ snapshot })).replayed, true);
+  assert.equal(git(repo, 'rev-parse', 'HEAD^'), original);
+});
+
+test('预检、联网和规模按项目生效，配置热更新下调权限，不误启动模型', async t => {
+  const { liveAgent } = await import('../agent/agent.mjs');
+  const { root, workbench, config } = fixture(t, { multiDevice: true, deviceId: 'desk' });
+  const command = path.join(root, 'cli');
+  const file = path.join(root, 'config');
+  const trace = path.join(root, 'args');
+  fs.writeFileSync(command, `#!${process.execPath}
+    import fs from 'node:fs';
+    for await (const part of process.stdin) {}
+    fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify(process.argv));
+  `, { mode: 0o700 });
+  config.engines.codex = { type: 'codex', command };
+  const write = () => fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  write();
+  const a = liveAgent(structuredClone(config), file, { workbench });
+  t.after(() => a.close());
+  const target = { project: 'demo', device: 'desk' };
+  const start = opts => a.call('coder_start', { ...target, mode: 'implement', task: 'test', size: 'complex', request_id: 'test-net-0001', ...opts });
+  const missing = 'mini-mcp-no-such-tool';
+  const cap = (await a.call('repo_list', { ...target, requires: 'git,' + missing })).capabilities;
+  assert.deepEqual(cap.missing_tools, [missing]);
+  await assert.rejects(start({ requires: missing }), /缺少验证工具/);
+  await assert.rejects(start({ task: '先本地提交文档，再开发' }), /local_commit/);
+  await assert.rejects(start({ network: 'online' }), /未授权/);
+  assert.equal(fs.existsSync(trace), false);
+  config.projects.demo.network = 'online';
+  write();
+  assert.equal((await a.call('repo_list', target)).capabilities.network, 'online');
+  await assert.rejects(start({ network: 'online', mode: 'review' }), /不支持联网/);
+  const job = await start({ network: 'online' });
+  assert.equal(job.runtime.timeout_ms, 3600000);
+  assert.equal(job.codex_options.service_tier, 'standard');
+  delete config.projects.demo.network;
+  config.projects.demo.allowCoder = false;
+  write();
+  assert.throws(() => start({}), /等待/);
+  const result = await eventually(() => a.call('coder_check', { device: 'desk', job_id: job.job_id }), j => j.status !== 'running');
+  assert.equal(result.status, 'done');
+  assert.match(fs.readFileSync(trace, 'utf8'), /network_access=true/);
+  await assert.rejects(start({}), /浏览/);
+  fs.writeFileSync(file, '{');
+  assert.throws(() => start({}), /配置/);
+});

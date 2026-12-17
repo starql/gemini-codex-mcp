@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // 配对只生成本机配置和可交给管理员的摘要，不调用 Cloudflare。
+import { permissions } from './policy.mjs';
 import { directoryMode, projectAccess, projectName } from './projects.mjs';
 import { parseDevices } from '../worker/worker.mjs';
 import fs from 'node:fs';
@@ -61,7 +62,7 @@ function readPair() {
 }
 
 const paired = () => readPair().config;
-const projectHelp = '用法 node agent/setup.mjs project list | set 别名 read|review|write 路径 [auto|git|workspace] | access 别名 read|review|write | remove 别名';
+const projectHelp = '用法 node agent/setup.mjs project list | set 别名 read|review|write|maintain 路径 [auto|git|workspace] | access 别名 read|review|write|maintain | network 别名 offline|online|development|test|custom [域名,域名] | remove 别名';
 
 function projectCommand([action, alias, access, dir, mode = 'auto', ...extra]) {
   if (action === 'list' && alias === undefined) {
@@ -72,12 +73,14 @@ function projectCommand([action, alias, access, dir, mode = 'auto', ...extra]) {
         const root = fs.realpathSync(settings.path);
         if (fs.statSync(root).isDirectory()) type = directoryMode(settings, root) ? 'workspace' : 'git';
       } catch {}
-      console.log([name, projectAccess(settings), type, settings.path].join('\t'));
+      console.log([name, settings.maintainer ? 'maintain' : projectAccess(settings), type, settings.path, settings.network ?? 'offline'].join('\t'));
     }
     return;
   }
-  const validAccess = ['read', 'review', 'write'].includes(access);
-  const valid = (action === 'remove' && access === undefined)
+  const validAccess = ['read', 'review', 'write', 'maintain'].includes(access);
+  const valid = (action === 'network' && ['offline','online','development','test','custom'].includes(access)
+    && (['offline','online'].includes(access) ? dir === undefined : !!dir) && mode === 'auto')
+    || (action === 'remove' && access === undefined)
     || (action === 'access' && validAccess && dir === undefined)
     || (action === 'set' && validAccess && dir && ['auto', 'git', 'workspace'].includes(mode));
   if (!alias || !projectName.test(alias) || extra.length || !valid) throw new Error(projectHelp);
@@ -94,6 +97,12 @@ function projectCommand([action, alias, access, dir, mode = 'auto', ...extra]) {
     if (action !== 'set' && !Object.hasOwn(config.projects, alias)) throw new Error('未找到该项目别名。');
     if (action === 'remove') {
       delete config.projects[alias];
+    } else if (action === 'network') {
+      const settings = config.projects[alias];
+      settings.network = access;
+      if (dir) settings.domains = dir.split(',');
+      else delete settings.domains;
+      permissions(settings);
     } else {
       if (action === 'set') {
         const root = fs.realpathSync(dir);
@@ -105,10 +114,17 @@ function projectCommand([action, alias, access, dir, mode = 'auto', ...extra]) {
         if (mode !== 'auto') config.projects[alias].workspace = mode === 'workspace';
       }
       const settings = config.projects[alias];
-      settings.allowCoder = access === 'write';
+      settings.allowCoder = access === 'write' || access === 'maintain';
+      if (access === 'maintain') settings.maintainer = true;
+      else delete settings.maintainer;
+      if (!settings.allowCoder) {
+        delete settings.network;
+        delete settings.domains;
+      }
       if (access === 'review') settings.allowReview = true;
       else delete settings.allowReview;
       if (!settings.allowCoder) delete settings.commitBranch;
+      if (settings.maintainer && directoryMode(settings, settings.path)) throw new Error('本地提交必须指定 Git 仓库。');
       projectAccess(settings);
     }
     fs.writeFileSync(temp, JSON.stringify(config, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
@@ -118,7 +134,7 @@ function projectCommand([action, alias, access, dir, mode = 'auto', ...extra]) {
     fs.rmSync(temp, { force: true });
     fs.rmdirSync(lock);
   }
-  console.log('已更新本机配置。等待任务结束后重启 Agent 生效。');
+  console.log('已更新本机配置。2.4 多设备 Agent 空闲后下次请求自动生效。');
   console.log('授权父目录将覆盖整个子树。调低或删除别名后，请检查是否另有上级或同路径授权。');
 }
 

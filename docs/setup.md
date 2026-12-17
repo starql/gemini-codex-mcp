@@ -1,4 +1,4 @@
-# 安装 Gemini Codex MCP 2.3
+# 安装 Gemini Codex MCP 2.4
 
 [返回首页](../README.md) · [日常管理与排障](operations.md)
 
@@ -6,7 +6,7 @@
 
 ## 1. 准备文件
 
-从 [Release](https://github.com/starql/gemini-codex-mcp/releases/tag/v2.3.1) 下载 `mini-mcp-2.3.1.zip` 并解压。GitHub 自动生成的 `Source code` 包不含共享规则，使用源码请先看[源码安装](#从源码安装与运行测试)。
+从 [Release](https://github.com/starql/gemini-codex-mcp/releases/tag/v2.4.0) 下载 `mini-mcp-2.4.0.zip` 并解压。GitHub 自动生成的 `Source code` 包不含共享规则，使用源码请先看[源码安装](#从源码安装与运行测试)。
 
 在终端进入解压后的 `mini-mcp` 目录。下文命令默认从这个目录运行。使用 Node.js 24.5+，本版本用 24.22.2 验证。
 
@@ -85,7 +85,7 @@ curl -fsSI "$worker_url/mcp"
 curl -fsS "$worker_url/.well-known/oauth-authorization-server"
 ```
 
-期望看到版本 `2.3.1`、MCP 入口返回 200，以及 OAuth 发现文档。这里验证的是云端。下一步才把 Mac 连上。
+期望看到版本 `2.4.0`、MCP 入口返回 200，以及 OAuth 发现文档。这里验证的是云端。下一步才把 Mac 连上。
 
 ## 5. 建立只读测试项目
 
@@ -144,7 +144,7 @@ https://worker.example.invalid/mcp
 
 先检查配置里的 `engines.codex.command`。默认指向 ChatGPT.app 内置的 Codex CLI，找不到时可填已安装的 `codex` 可执行文件绝对路径。先在本机确认这个 CLI 已登录并可运行。
 
-确认没有在跑的任务，按 Control+C 停掉前台 Agent。执行下面的命令，再重跑第 6 步的启动命令。
+在另一个终端进入工具目录，运行下面的命令。2.4 多设备 Agent 空闲后会自动加载项目设置。
 
 ```sh
 node agent/setup.mjs project access demo write
@@ -163,7 +163,8 @@ node agent/setup.mjs project access demo write
 | 当前版本 | 升级方式 |
 | --- | --- |
 | 单机版，地址有 `/u/设备名/mcp` | 先用第 3 步配一份空白白名单，或执行 `node agent/setup.mjs pair desk --from-current` 复制原配置里的**所有项目权限**。检查白名单，沿用原 `worker/wrangler.toml` 部署新版代码，再做第 4 步。已有 PIN 可保留。停掉旧 Agent，使用新配置启动，在 Gemini 改用 `/mcp` 重新关联。 |
-| 2.0 多设备版 | 保留设备表、签名密钥和本机配置。将 Worker 和每台 Agent 一起升级至 2.3，重新启动 Agent，刷新 Gemini 工具列表。确认 `coder_start` 有 `mode` 和 `request_id`。2.0 的 Agent 不会接收新版任务。 |
+| 2.0 多设备版 | 保留设备表、签名密钥和本机配置。将 Worker 和每台 Agent 一起升级至 2.4，重新启动 Agent，刷新 Gemini 工具列表。确认 `coder_start` 有 `mode` 和 `request_id`。2.0 的 Agent 不会接收新版任务。 |
+| 2.3 多设备版 | 等任务结束后升级并重启 Agent，部署 2.4 Worker，刷新工具列表。原权限和固定超时保留。需要新能力时参照[日常管理](operations.md)启用。 |
 | 2.2 多设备版 | 保留原配置，等任务结束后更新各台 Agent，再部署同版本 Worker。刷新 Gemini 工具列表，确认 git_inspect 有 view 参数。旧 Agent 无法提供新查询。 |
 | 2.1 多设备版 | 保留配对和设备表。先检查现有 `allowCoder: true` 路径，普通目录升级后也可派单。只允许 Git 根目录的项目请显式加 `workspace: false`。换用新版 Agent 并重启，已有只读配置继续只读。Worker 协议兼容，更新 Worker 后 Gemini 可获得新版权限说明。 |
 

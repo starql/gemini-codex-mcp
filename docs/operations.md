@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [安装与升级](setup.md)
 
-下文使用 2.3 多设备模式。命令默认在 `mini-mcp` 目录执行。配置和运行记录默认放在 `~/.ai-workbench`，自定义目录时，配对、启动和交接命令都要使用同一个 `AI_WORKBENCH_DIR`。
+下文使用 2.4 多设备模式。命令默认在 `mini-mcp` 目录执行。配置和运行记录默认放在 `~/.ai-workbench`，自定义目录时，配对、启动和交接命令都要使用同一个 `AI_WORKBENCH_DIR`。
 
 ## 管理项目、设备和账号
 
@@ -22,6 +22,7 @@ node agent/setup.mjs project list
 | `read` | 列目录、读文件、搜索、查看已有 Git 状态，不能派单 | `allowCoder: false` |
 | `review` | 还可让 Codex 做只读调研、挑刺、独立评审 | `allowCoder: false` 和 `allowReview: true` |
 | `write` | 还可让 Codex 在工作区改文件和跑测试 | `allowCoder: true` |
+| `maintain` | 具体 Git 仓库还可按指定文件做本地提交 | `allowCoder: true` 和 `maintainer: true` |
 
 只想改权限，用 `access`。只想取消登记，用 `remove`。下面三行按需选一行执行。
 
@@ -33,7 +34,7 @@ node agent/setup.mjs project remove work
 
 - `set` 新增或替换一个别名的路径、权限和目录模式，`access` 保留路径和模式，`remove` 不删除目录和文件。设备名和项目别名用 1–64 位英文字母、数字、连字符或下划线，首位为字母或数字。
 - 命令只改本机 `~/.ai-workbench/mini-mcp.multi.json`，原子写入并保持 `0600`。也可以手改其中的 `projects`，路径要写绝对路径。使用自定义工作目录时，注意 `AI_WORKBENCH_DIR` 要与 Agent 一致。
-- **等任务结束，重启这台 Mac 的 Agent 才生效。** 改权限无需部署 Worker。请 Gemini 重新调用 `repo_list` 查看设备的项目列表，用 `access` 核对权限。旧版只看 `allowCoder` 会把评审权限也显示成不可写。
+- **多设备 Agent 空闲后的下一次项目请求自动加载项目、模型默认值和超时设置。** 忙时可继续查单和停单，改设备、配对、引擎、规则或程序本身仍要重启。 改权限无需部署 Worker。请 Gemini 重新调用 `repo_list` 查看设备的项目列表，用 `access` 核对权限。旧版只看 `allowCoder` 会把评审权限也显示成不可写。
 - 同一个 Worker 的所有已授权账号共享项目权限。Gemini 对话不能修改项目登记。只给允许发送给 Gemini 和本机编码引擎处理的目录授权。
 
 ### 需要跨子目录开发时
@@ -91,11 +92,37 @@ Gemini 通常会代填参数。下面是一条 `coder_start` 的示例请求，�
 - `request_id` 是派单前生成的请求号，格式为 8–80 位字母、数字、连字符或下划线，首位为字母或数字。原单原参数重试必须沿用原号。内容改变或返工时使用新号。
 - `job_id` 是 Agent 登记后的任务号。查单传原设备和两个编号中的一个。停止任务只能用原设备和任务号。
 - `resume_id` 用于续跑实施会话。调研、挑刺和独立评审都从新会话开始，不能传这个值。
-- 可在单次请求中指定 `model`、`reasoning_effort` 和 `service_tier`。默认由 CLI 选择模型，推理请求 `high`，速度请求 `ultrafast`。速度也可选 `standard` 或 `fast`。实际支持情况和消耗取决于模型及账号。`codex_options` 记录请求值，查到实际模型时才会另有 `model` 字段。
+- 可在单次请求中指定 `model`、`reasoning_effort` 和 `service_tier`。默认由 CLI 选择模型，推理请求 `high`，多设备速度请求 `standard`。速度也可选 `ultrafast` 或 `fast`。实际支持情况和消耗取决于模型及账号。`codex_options` 记录请求值，查到实际模型时才会另有 `model` 字段。
 
-默认任务超时 10 分钟，可调整配置顶层的 `timeoutMs`。配置里的 `limits` 默认将实施摘要限制为 1,500 字符，其余三种摘要各 2,500 字符，差异正文合计 4,000 字符。摘要可设 200–4,000，差异可设 200–12,000。参见[配置样例](../config/mini-mcp.example.json)。
+旧版数字 `timeoutMs` 仍表示固定毫秒数。设为 `"auto"` 或省略时，按任务规模计算。配置里的 `limits` 默认将实施摘要限制为 1,500 字符，其余三种摘要各 2,500 字符，差异正文合计 4,000 字符。摘要可设 200–4,000，差异可设 200–12,000。参见[配置样例](../config/mini-mcp.example.json)。
 
 成功时默认不回传原始日志，失败和超时默认返回 stdout、stderr 各最多 15 行脱敏日志。显式指定 `tail_lines` 可取 0–200 行。只想看摘要时设 `include_diff: false`。收到 `context_hint` 可以收尾后开新对话。该提醒按项目统计去重后的工具回传量，无法计量 Gemini 实际 token 或订阅余额。
+
+## 派单前检查与本地提交
+
+指定项目的 `repo_list` 返回 `capabilities`。可用 `requires=git,node` 检查 Agent 的 PATH，派单时再传一遍可拦截缺工具的任务。它不会执行验证命令或证明版本、账号、依赖、测试设备可用。开始执行前还会检查权限、占用、续跑绑定、可执行文件、网络和 Git 基线。提示词中明显冲突的提交指令会提前退回，复杂自然语言仍需人工复核。
+
+**本地提交**。只给信任的具体 Git 仓库授予 `maintain`，普通父目录只用于开发。临时允许一次时，完成后用 `project access demo write` 撤销。已授权客户端可以发起提交，Agent 不会在 Mac 再弹确认框。用户意图由客户端确认，Agent 核验本机设置和结构化参数。
+
+先用 `git_inspect` 查看当前分支、快照和改动，读完待提交文件并按仓库规则完成验证。然后单独用 `coder_start` 传入设备、项目、新请求号和以下字段：
+
+- `mode=local_commit`，`task` 仅为一行提交说明。不要同时指定模型、联网、续跑或开发契约。
+- `commit_branch` 和 `snapshot` 取自刚才的检查，`commit_files` 每行一个精确的仓库相对路径，最多 64 个。拒绝敏感路径、过期快照、部分暂存冲突、未完成的合并和检测到的可执行提交钩子。需要钩子的项目请在本机按项目流程操作。
+- 只提交所选文件，其他已暂存文件保留。新文件通过意向添加登记，失败时可能留下索引标记，先核对 HEAD 和索引，勿盲重试。任务完成后查 `commit_id` 并用 `git_inspect` 核对提交内容。旧任务不会被自动续跑。
+
+**联网**。网络上限由本机设定，实施派单明确传同名 `network` 才开启。系统默认离线。以下命令按需选一条。
+
+```sh
+node agent/setup.mjs project network demo offline
+node agent/setup.mjs project network demo development registry.npmjs.org
+node agent/setup.mjs project network demo test test.example.invalid
+node agent/setup.mjs project network demo custom api.example.invalid
+node agent/setup.mjs project network demo online
+```
+
+中间三种策略由使用者填写精确域名，多个域名用逗号分隔。要求本机 Codex 支持网络代理，预检需要看到代理标记并确认回环直连受阻。预检失败不降级放行。此功能只用于 Codex 沙箱命令，不控制模型服务或其他宿主进程。`online` 允许一般网络访问，可连接内网和外网，仅给可信项目使用。服务没有推送、部署接口，任务指令禁止这些行为。联网的通用命令仍可能产生外部副作用，不能当作网络防火墙。不要把发布凭据提供给执行环境。
+
+**时长与模型**。自动模式下 `size` 可选 analysis、small、normal、complex、integration，初始时长分别为 10、15、30、60、120 分钟。实施默认 normal，其余默认 analysis。临近超时时最近两分钟仍有输出，每次最多延长 5 分钟，最长为初始时长两倍且不超过 `maxTimeoutMs`（默认两小时）。输出不等于有效进展。配置顶层 `defaults` 支持 model、reasoning_effort、service_tier。指定模型时参考本机 Codex 模型缓存，已知不兼容的档位会在 `codex_options.adjustment` 说明调整，缓存缺失或过时仍可能请求失败。
 
 ## 查单和验收
 
@@ -150,7 +177,7 @@ tail -n 5 "$HOME/.ai-workbench/run/mini-mcp-multi.log"
 | 现象 | 先检查 |
 | --- | --- |
 | 没有自定义应用入口 | 对照 [Gemini 要求](https://support.google.com/gemini/answer/17209137?hl=en) 检查个人账号、地区、语言和历史记录设置，在网页版关联 |
-| `/health` 正常但无法关联 | 确认新部署的版本为 2.3.1，检查 `/mcp` 及 OAuth 发现文档。旧单机地址迁移后会返回 404。未授权的 MCP POST 返回 401 属于正常行为 |
+| `/health` 正常但无法关联 | 确认新部署的版本为 2.4.0，检查 `/mcp` 及 OAuth 发现文档。旧单机地址迁移后会返回 404。未授权的 MCP POST 返回 401 属于正常行为 |
 | 503 | 核对设备表、签名密钥、授权口令和 Worker 的 `DEVICE_HUB` 绑定。部分新配置缺失时服务会拒绝请求 |
 | 设备离线或关闭码 1006 | 确认 Mac 醒着、Agent 正在运行、代理可用、设备名和配对摘要匹配 |
 | 关闭码 4000 | 同一设备身份被新连接替换，旧 Agent 停止抢连。不要把一台电脑的配置复制到另一台 |
