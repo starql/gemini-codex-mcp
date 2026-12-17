@@ -391,10 +391,16 @@ export function createReadTools(config, rules) {
     return { project, matches: result.slice(0, 80).map(item => ({ ...item, text: truncate(item.text, 4_000) })), truncated: truncated || result.length > 80 };
   }
 
-  function gitInspect({ project, path: scope, include_diff = true, max_diff_chars, log_n } = {}, { compact = false } = {}) {
+  function gitInspect({ project, path: scope, include_diff = true, max_diff_chars, log_n, commit, offset, view, base, ref } = {}, { compact = false } = {}) {
     const selected = getProject(project);
     const relative = access(selected, scope, { deleted: true }).relative;
+    if (view !== undefined && (!['compare', 'merge_base', 'file', 'history', 'blame', 'branches', 'tags', 'worktrees', 'stash'].includes(view)
+      || commit !== undefined)) throw new Error('view 无效或与 commit 冲突。');
+    const comparing = view === 'compare' || view === 'merge_base';
+    if (comparing && !base || !comparing && base !== undefined || !view && ref !== undefined) throw new Error('请检查 base 和 ref 参数。');
+    if (!view && offset !== undefined && commit === undefined) throw new Error('offset 仅适用于提交补丁。');
     if (selected.workspace) {
+      if (view || commit !== undefined) throw new Error('请使用具体 Git 子仓库别名读取提交。');
       return {
         project, workspace: true, access: selected.access, allowCoder: selected.allowCoder, branch: null, head: null,
         warning: '目录模式没有统一的 Git 基线。查差异请指定具体子仓库别名。',
@@ -442,8 +448,7 @@ export function createReadTools(config, rules) {
       }
     }
     const excluded = new Set();
-    const collect = staged => {
-      const args = ['diff', ...(staged ? ['--cached'] : []), ...gitDiffOptions];
+    const collect = args => {
       const records = nullFields(git(selected, [...args, '--raw', '--no-abbrev', '-z', '--', ...selectedPaths]));
       const names = [];
       for (let index = 0; index < records.length; index += 2) {
@@ -458,8 +463,103 @@ export function createReadTools(config, rules) {
       }
       return { args, names };
     };
-    const unstaged = collect(false);
-    const staged = collect(true);
+    function resolveRef(value) {
+      if (typeof value !== 'string' || !/^[\p{L}\p{N}_][\p{L}\p{N}._/-]{0,254}$/u.test(value)
+        || value.includes('..') || value.includes('//')) throw new Error('请提供提交哈希或明确的分支、标签名。');
+      const rev = name => output(['rev-parse', '--verify', '--end-of-options', name + '^{commit}']).trim();
+      if (value === 'HEAD' || value.startsWith('refs/')) return rev(value);
+      const hits = ['heads', 'remotes', 'tags'].map(kind => 'refs/' + kind + '/' + value)
+        .filter(name => opt(['show-ref', '--verify', '--hash', name], ''));
+      if (hits.length > 1) throw new Error('分支与标签同名，请使用完整 refs 名称。');
+      if (hits.length) return rev(hits[0]);
+      if (!/^[a-f0-9]{7,64}$/i.test(value)) throw new Error('未找到指定分支或标签。');
+      return rev(value);
+    }
+    function page(text, key) {
+      assertSafe(text);
+      const start = boundedInt(offset, 0, text.length, 0);
+      let pos = 0, part = '', more = false;
+      for (const ch of text) {
+        if (pos >= start + limit) { more = true; break; }
+        if (pos++ >= start) part += ch;
+      }
+      if (pos < start) throw new Error('offset 超过文本长度。');
+      return { [key]: part, offset: start, next_offset: more ? pos : null, truncated: more };
+    }
+    if (view && !comparing) {
+      const perFile = ['file', 'history', 'blame'].includes(view);
+      if (!perFile && (ref !== undefined || relative)) throw new Error('列表查询不需要 ref 或 path。');
+      const result = { project, view };
+      let text;
+      if (perFile) {
+        if (!relative) throw new Error('需要文件 path。');
+        const id = resolveRef(ref ?? 'HEAD');
+        result.revision = id;
+        if (view === 'history') {
+          text = output(['log', '--follow', '--no-show-signature', '--format=%H %cs %s', '-n',
+            String(boundedInt(log_n, 20, 20)), id, '--', relative]);
+        } else {
+          const row = output(['ls-tree', '--full-tree', id, '--', relative]);
+          const blob = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(row)?.[1];
+          if (!blob || !safeBlob(blob)) throw new Error('历史文件不存在或不是可读取的普通文本。');
+          text = output(['cat-file', 'blob', blob]);
+          assertSafe(text);
+          if (view === 'blame') {
+            const raw = output(['blame', '--line-porcelain', id, '--', relative]);
+            let header;
+            const lines = [];
+            for (const line of raw.split('\n')) {
+              const match = /^([a-f0-9]{40,64}) \d+ (\d+)/.exec(line);
+              if (match) header = match;
+              if (line.startsWith('\t') && header) lines.push(header[2] + ' ' + header[1] + ' ' + line.slice(1));
+            }
+            text = lines.join('\n');
+          }
+        }
+      } else if (view === 'worktrees') {
+        text = output(['worktree', 'list', '--porcelain']).trim().split('\n\n').map((block, i) => {
+          const lines = block.split('\n');
+          const label = lines[0] === 'worktree ' + selected.root ? 'current' : 'worktree-' + (i + 1);
+          return [label, ...lines.filter(line => /^(HEAD |branch refs\/heads\/|detached$|bare$)/.test(line))].join(' ');
+        }).join('\n');
+      } else if (view === 'stash') {
+        text = output(['stash', 'list', '--format=%gd %H %gs']);
+      } else {
+        const refs = view === 'tags' ? ['refs/tags'] : ['refs/heads', 'refs/remotes'];
+        text = output(['for-each-ref', '--format=%(refname) %(objectname)', ...refs]);
+      }
+      return { ...result, ...page(text, 'text') };
+    }
+    if (commit !== undefined || comparing) {
+      let id, parents, range;
+      if (comparing) {
+        id = resolveRef(ref ?? 'HEAD');
+        const from = resolveRef(base);
+        range = [view === 'merge_base' ? output(['merge-base', from, id]).trim() : from, id];
+      } else {
+        if (typeof commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(commit)) throw new Error('commit 需要 Git 提交哈希。');
+        const matches = output(['rev-parse', '--disambiguate=' + commit.toLowerCase()]).trim().split('\n');
+        id = matches[0];
+        if (!id || matches.length !== 1 || output(['cat-file', '-t', id]).trim() !== 'commit') {
+          throw new Error('提交不存在或哈希不唯一，请提供完整提交哈希。');
+        }
+        const parentText = output(['show', '-s', '--format=%P', id, '--']).trim();
+        parents = parentText ? parentText.split(' ') : [];
+        range = parents.length ? [parents[0], id] : ['--root', id];
+      }
+      const section = collect(['diff-tree', '-r', '--no-commit-id', ...gitDiffOptions, ...range]);
+      const patch = utf8(diff(section));
+      assertSafe(patch);
+      assertSafe(patch.replace(/^[ +\-]/gm, ''));
+      const stat = diffStat([section]);
+      assertSafe(JSON.stringify(stat));
+      return {
+        project, ...(comparing ? { view, revision: id, base: range[0] } : { commit: id, parents, base: parents[0] ?? null }),
+        excluded_count: excluded.size, diff_stat: stat, ...(include_diff ? page(patch, 'commit_diff') : {}),
+      };
+    }
+    const unstaged = collect(['diff', ...gitDiffOptions]);
+    const staged = collect(['diff', '--cached', ...gitDiffOptions]);
     const records = nullFields(git(selected, [
       'status', '--short', '--branch', '-z', '--no-renames', '--untracked-files=all', '--', ...selectedPaths,
     ]));
@@ -475,7 +575,7 @@ export function createReadTools(config, rules) {
     }
     // 分批使用字面路径，并且在截断之前检查所有差异。
     function diff({ args, names }, flags = ['--patch']) {
-      if (!include_diff || !names.length) return Buffer.alloc(0);
+      if ((!include_diff && flags[0] === '--patch') || !names.length) return Buffer.alloc(0);
       const segments = [];
       let batch = [];
       let size = 0;
@@ -493,11 +593,11 @@ export function createReadTools(config, rules) {
       return Buffer.concat(segments);
     }
 
-    function diffStat() {
+    function diffStat(sections) {
       const byPath = new Map();
       let insertions = 0;
       let deletions = 0;
-      for (const section of [unstaged, staged]) {
+      for (const section of sections) {
         const paths = new Set(section.names);
         for (const record of nullFields(diff(section, ['--numstat', '-z']))) {
           const match = /^(\d+)\t(\d+)\t([\s\S]+)$/.exec(record);
@@ -537,7 +637,7 @@ export function createReadTools(config, rules) {
     const unstagedDiff = shorten(current, currentLimit);
     return {
       ...result, unstaged_diff: unstagedDiff, staged_diff: shorten(index, limit - unstagedDiff.length),
-      diff_stat: diffStat(),
+      diff_stat: diffStat([unstaged, staged]),
     };
   }
 
@@ -663,7 +763,7 @@ export function instanceLock(workbench) {
   };
 }
 
-function connect(config, agent, endpoint) {
+export function connect(config, agent, endpoint, Socket = WebSocket) {
   const url = new URL(endpoint.href);
   const protocols = config.multiDevice ? ['mini-mcp-v2.1', 'auth.' + config.agentKey] : [];
   if (!config.multiDevice) url.searchParams.set('key', config.agentKey);
@@ -683,23 +783,44 @@ function connect(config, agent, endpoint) {
   function schedule() {
     if (closed || retry) return;
     offline();
-    const delay = Math.min(60_000, 1_000 * 2 ** Math.min(failures++, 6));
+    const delay = Math.min(15_000, 1_000 * 2 ** Math.min(failures++, 4));
     retry = setTimeout(() => { retry = undefined; open(); }, delay + Math.random() * 500);
   }
   function open() {
     let connection;
-    try { connection = new WebSocket(url, protocols); } catch { schedule(); return; }
+    try { connection = new Socket(url, protocols); } catch { schedule(); return; }
     socket = connection;
     let lastPong = Date.now();
     let connectedAt;
+    const current = () => !closed && socket === connection;
+    function retire(reason, code) {
+      if (!current()) return;
+      socket = undefined;
+      clearTimeout(watchdog);
+      clearInterval(heartbeat);
+      if (code === 4000 && config.multiDevice) {
+        notifyCompletion('offline');
+        console.error('mini-mcp 设备被另一连接替换（关闭码 4000），暂停重连。请核对两台电脑的设备名和密钥。');
+        return;
+      }
+      if (connectedAt !== undefined && lastPong - connectedAt >= 30_000) failures = 0;
+      console.error(`mini-mcp Agent ${reason}，将退避重连。`);
+      schedule();
+      // 代理失联时 close 回调可能一直不来，重连不依赖旧连接完成关闭。
+      if (code === undefined) {
+        try { connection.close(); } catch {}
+      }
+    }
     const send = value => {
-      if (connection.readyState !== WebSocket.OPEN) return;
-      try { connection.send(JSON.stringify(value)); } catch {}
+      if (!current() || connection.readyState !== Socket.OPEN) return;
+      try { connection.send(JSON.stringify(value)); } catch { retire('发送失败'); }
     };
-    watchdog = setTimeout(() => {
-      if (connection.readyState !== WebSocket.OPEN) connection.close();
-    }, 15_000);
+    watchdog = setTimeout(() => retire('握手超时'), 15_000);
     connection.addEventListener('open', () => {
+      if (!current()) {
+        try { connection.close(); } catch {}
+        return;
+      }
       clearTimeout(watchdog);
       clearTimeout(disconnectedTimer);
       disconnectedTimer = undefined;
@@ -707,11 +828,12 @@ function connect(config, agent, endpoint) {
       lastPong = connectedAt;
       console.log('mini-mcp Agent 已连接。');
       heartbeat = setInterval(() => {
-        if (Date.now() - lastPong >= 50_000) connection.close();
+        if (Date.now() - lastPong >= 30_000) retire('心跳超时');
         else send({ type: 'ping' });
-      }, 15_000);
+      }, 10_000);
     });
     connection.addEventListener('message', async event => {
+      if (!current()) return;
       if (typeof event.data !== 'string' || event.data.length > 256_000) return;
       let request;
       try { request = JSON.parse(event.data); } catch { return; }
@@ -731,19 +853,13 @@ function connect(config, agent, endpoint) {
       }
     });
     connection.addEventListener('error', () => {
-      // 原生错误对象可能带有完整反连 URL，不将它写入日志。
+      // 给 close 事件留出报告关闭码的时间，不记录可能含地址的原始错误。
+      if (!current()) return;
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => retire('连接异常'), 1_000);
     });
     connection.addEventListener('close', event => {
-      clearTimeout(watchdog);
-      clearInterval(heartbeat);
-      if (connectedAt && Date.now() - connectedAt > 30_000) failures = 0;
-      if (!closed && config.multiDevice && event.code === 4000) {
-        notifyCompletion('offline');
-        console.error('mini-mcp 设备被另一连接替换（关闭码 4000），暂停重连。请核对两台电脑的设备名和密钥。');
-        return;
-      }
-      if (!closed) console.error(`mini-mcp Agent 连接中断（关闭码 ${event.code}），将退避重连。`);
-      schedule();
+      retire(`连接中断（关闭码 ${event.code}）`, event.code);
     });
   }
   open();

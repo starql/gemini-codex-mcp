@@ -10,7 +10,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createAgent } from '../agent/agent.mjs';
+import { createAgent, connect } from '../agent/agent.mjs';
 
 const fakeKey = ['sk', 'test', '1234567890abcdefghij'].join('-');
 const mockSession = '11111111-2222-4333-8444-555555555555';
@@ -1102,4 +1102,104 @@ test('自动识别普通文件夹，可独立授予只读评审，拒绝写入�
   await assert.rejects(a.call('coder_start', {
     device, project: 'browse', mode: 'research', task: 'check', request_id: 'request-browse',
   }), /仅可浏览/);
+});
+
+test('握手和心跳超时不依赖 close，旧连接不能派单，设备替换停止重试', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1000 });
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'error', () => {});
+  const sockets = [];
+  class Socket extends EventEmitter {
+    static OPEN = 1;
+    constructor() { super(); sockets.push(this); }
+    addEventListener(...args) { this.on(...args); }
+    open() { this.readyState = 1; this.emit('open'); }
+    send() {}
+    close() {} // 代理卡住，不返回关闭事件
+  }
+  let calls = 0;
+  const stop = connect({ multiDevice: true }, { call() { calls++; } }, new URL('wss://example.invalid'), Socket);
+  t.after(stop);
+  const tick = ms => t.mock.timers.tick(ms);
+  tick(15000);
+  tick(1600);
+  assert.equal(sockets.length, 2);
+  sockets[1].open();
+  for (let i = 0; i < 3; i++) tick(10000);
+  tick(2600);
+  assert.equal(sockets.length, 3);
+  sockets[2].open();
+  sockets[1].emit('message', { data: JSON.stringify({ id: 'old', tool: 'coder_start' }) });
+  sockets[1].emit('close', { code: 1006 });
+  assert.equal(calls, 0);
+  tick(5000);
+  assert.equal(sockets.length, 3);
+  sockets[2].emit('close', { code: 4000 });
+  tick(60000);
+  assert.equal(sockets.length, 3);
+});
+
+test('只读别名按哈希分页还原历史补丁，不混入工作区，敏感路径过滤，先扫描后分页', async t => {
+  const { call, repo } = fixture(t);
+  const inspect = (commit, opts) => call('git_inspect', { project: 'readonly', commit, ...opts });
+  const id = git(repo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'code.txt'), 'dirty');
+  const first = await inspect(id.slice(0, 8), { max_diff_chars: 20 });
+  assert.equal(first.commit, id);
+  assert.deepEqual(first.parents, []);
+  assert.equal(first.excluded_count, 1);
+  assert.equal(first.next_offset, 20);
+  const last = await inspect(id, { offset: first.next_offset });
+  assert.equal(last.next_offset, null);
+  assert.equal((first.commit_diff + last.commit_diff).trim(), git(repo, 'show', '--format=', id, '--', 'code.txt'));
+  const stat = await inspect(id, { include_diff: false });
+  assert.equal(stat.diff_stat.insertions, 3);
+  assert.equal(stat.commit_diff, undefined);
+  for (const bad of ['HEAD', '--help', '1234567..abcdef0', 'abcd']) await assert.rejects(inspect(bad), /哈希/);
+  fs.writeFileSync(path.join(repo, 'code.txt'), 'secret ' + fakeKey);
+  git(repo, 'add', 'code.txt');
+  const unsafe = git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit-tree', git(repo, 'write-tree'), '-p', id, '-m', 'test');
+  await assert.rejects(inspect(unsafe, { max_diff_chars: 1 }), /疑似密钥/);
+});
+
+test('只读项目支持双点与三点比较、历史文件、逐行来源、跟随改名和清单', async t => {
+  const { call, repo } = fixture(t);
+  const inspect = (view, opts = {}) => call('git_inspect', { project: 'readonly', view, ...opts });
+  const start = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'tag', 'v1', start);
+  const make = (name, value) => {
+    fs.writeFileSync(path.join(repo, 'code.txt'), value);
+    git(repo, 'add', 'code.txt');
+    const id = git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit-tree',
+      git(repo, 'write-tree'), '-p', start, '-m', name);
+    git(repo, 'update-ref', 'refs/heads/' + name, id);
+    return id;
+  };
+  const left = make('left', 'A\n');
+  const right = make('right', '😀B\n');
+  for (const view of ['compare', 'merge_base']) {
+    const result = await inspect(view, { base: 'left', ref: 'right' });
+    assert.equal(result.base, view === 'compare' ? left : start);
+    assert.equal(result.revision, right);
+    assert.equal(result.commit_diff.trim(), git(repo, 'diff', result.base, right));
+  }
+  const opts = { path: 'code.txt', ref: 'right' };
+  const first = await inspect('file', { ...opts, max_diff_chars: 1 });
+  assert.equal(first.text, '😀');
+  assert.equal((await inspect('file', { ...opts, offset: first.next_offset })).text, 'B\n');
+  assert.match((await inspect('blame', opts)).text, new RegExp('1 ' + right + ' 😀B'));
+  git(repo, 'mv', 'code.txt', 'new.txt');
+  const renamed = git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    'commit-tree', git(repo, 'write-tree'), '-p', right, '-m', 'rename');
+  assert.ok((await inspect('history', { ref: renamed, path: 'new.txt' })).text.includes(right));
+  assert.match((await inspect('branches')).text, /refs\/heads\/right/);
+  assert.match((await inspect('tags')).text, /refs\/tags\/v1/);
+  assert.equal((await inspect('stash')).text, '');
+  const worktrees = (await inspect('worktrees')).text;
+  assert.ok(worktrees.includes(start) && !worktrees.includes(repo));
+  await assert.rejects(inspect('file', { path: '.env' }), /敏感/);
+  await assert.rejects(inspect('file', { ...opts, ref: '--help' }), /分支/);
+  await assert.rejects(inspect('compare', { base: 'HEAD~1' }), /分支/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), start);
 });

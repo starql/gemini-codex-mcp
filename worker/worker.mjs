@@ -15,13 +15,23 @@ const boolean = { type: 'boolean' };
 const choice = (values, description) => ({ type: 'string', enum: values, description });
 const integer = (maximum, minimum = 1) => ({ type: 'integer', minimum, ...(maximum ? { maximum } : {}) });
 const tool = (name, description, properties, required = []) => ({
-  name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
+  name, description,
+  ...(!['coder_start', 'coder_stop'].includes(name) ? { annotations: {
+    readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+  } } : {}),
+  inputSchema: { type: 'object', properties, required, additionalProperties: false },
 });
 export const TOOLS = [
   tool('repo_list', '查看允许的项目或目录树', { project: string, path: string, depth: integer(4, 0) }),
   tool('file_read', '按行读取项目文本', { project: string, path: string, offset: integer(), limit: integer(1000) }, ['project', 'path']),
   tool('code_search', '按正则检索项目文本', { project: string, pattern: string, path: string, glob: string, ignore_case: boolean }, ['project', 'pattern']),
-  tool('git_inspect', '读取 Git 状态、提交和真实差异', {
+  tool('git_inspect', '读取工作区差异或指定 commit 的只读历史补丁；使用 Git 子仓库别名', {
+    view: choice(['compare', 'merge_base', 'file', 'history', 'blame', 'branches', 'tags', 'worktrees', 'stash'],
+      'compare 两端差异，merge_base 三点差异，file/history/blame 需 path，其他为列表。与 commit 互斥'),
+    base: { type: 'string', description: '比较起点，分支、标签或提交哈希' },
+    ref: { type: 'string', description: '比较终点或历史文件版本，默认 HEAD' },
+    commit: { type: 'string', pattern: '^[0-9a-fA-F]{7,64}$', description: '提交哈希，合并提交对比第一父提交' },
+    offset: { ...integer(0, 0), description: '补丁和 view 结果按 next_offset 继续读取' },
     project: string, path: string, include_diff: boolean, max_diff_chars: integer(60_000), log_n: integer(20, 0),
   }, ['project']),
   tool('coder_start', '用户确认方案后启动异步代码任务', {
@@ -34,7 +44,9 @@ export const TOOLS = [
   tool('coder_stop', '停止正在执行的代码任务', { job_id: string }, ['job_id']),
 ];
 
+const inspectCommit = '直接审查历史提交用 git_inspect(project=具体 Git 仓库别名, commit=哈希)，无需导出文件或派单。按 next_offset 续读至 null，检查 excluded_count，合并提交只对比第一父提交。';
 const instructions = [
+  inspectCommit,
   '先调用 repo_list 查可用项目。优先用 code_search 定位，再用 file_read 分段读所需行，严禁整本翻阅大文件。',
   '调用 repo_list 或 git_inspect 后，利用 recent_jobs 承接项目进度，优先查看 map_file 提示。调研和策划阶段只读，与用户确认方案后才调用 coder_start。',
   '派单给 coder_start 前写清具体目标文件和验证命令。返工优先复用 recent_jobs 或 coder_check 中同一项目的 resume_id。',
@@ -45,10 +57,11 @@ const instructions = [
   '按真实测试结果和 Git diff 审核。需要完整差异时，按文件路径调用 git_inspect。',
   '关于项目工具回传过多的提醒，只在收到 context_hint 时，在该轮答复末尾转述一次。',
 ].join(' ');
-const multiInfo = { ...serverInfo, version: '2.2.0' };
+const multiInfo = { ...serverInfo, version: '2.3.0' };
 // 2.0 Agent 会忽略只读模式，同时隔离子协议和已有连接。
 const agentProtocol = 'mini-mcp-v2.1';
 const multiInstructions = [
+  inspectCommit,
   'Gemini 网页只负责规划、派单和审查，给出目标和验收依据，不写或转交整段代码。未经用户明确授权不得派单，禁止自动提交、推送或发布。',
   '先用空参数 repo_list 查设备及在线状态，再按用户指定的 device 查该电脑的项目。新对话先确认设备，同一对话沿用明确选择。严禁猜测设备、自动切换设备或引擎、跨设备重试。',
   '按 repo_list 的 access 判断项目授权。read 仅浏览，review 可调研挑刺和只读评审，write 可用 coder_start 的 implement 写入。旧版没有 access 时按 allowCoder 判断。不得利用其他别名绕过授权。',
@@ -537,12 +550,19 @@ async function mcp(request, env, resource, metadataUrl, devices) {
     if (target && !reply.ok) {
       // 传输异常的响应体可能含内部信息，只转述已知故障。
       if (reply.status === 504) return failure('本机 Agent 工具调用超时，执行状态未知。');
-      if (output?.error === '本机 Agent 未连接') return failure('本机 Agent 未连接，请确认原设备已运行 2.1 或 2.2 Agent。');
+      if (output?.error === '本机 Agent 未连接') return failure('本机 Agent 未连接，请确认原设备已运行 2.1 或更高版本的 Agent。');
       if (output?.error === '本机 Agent 请求过多') return failure('本机 Agent 请求过多，请稍后再查。');
       return failure('本机 Agent 连接异常，执行状态未知。');
     }
     if (!Object.hasOwn(output, 'result')) {
       return failure(typeof output.error === 'string' ? output.error : '本机 Agent 暂不可用，执行状态未知。');
+    }
+    if (definition.name === 'git_inspect' && supplied.view && output.result?.view !== supplied.view) {
+      return failure('当前设备未返回所需 Git 视图，请升级本机 Agent 至 2.3。');
+    }
+    if (definition.name === 'git_inspect' && supplied.commit &&
+        (typeof output.result?.commit !== 'string' || !output.result.commit.startsWith(supplied.commit.toLowerCase()))) {
+      return failure('本机未返回指定提交，请更新 Agent 并使用 Git 子仓库别名。');
     }
     if (target && supplied.request_id && (typeof output.result?.job_id !== 'string' || !output.result.job_id.trim()
         || output.result.request_id !== supplied.request_id)) {
@@ -696,7 +716,8 @@ export class DeviceHub {
     if (path === '/status') {
       if (!this.context.getWebSockets().some(socket => socket.readyState === 1)) return json({ status: 'offline' });
       const pong = await this.runTool({ probe: true });
-      return json({ status: pong.ok ? 'online' : 'unknown' });
+      if (pong.ok) return json({ status: 'online' });
+      return json({ status: 'unknown', reason: pong.status === 504 ? '探活超时' : '连接变化或繁忙' });
     }
     if (path === '/tool') return this.runTool(data);
     return empty(404);
@@ -721,18 +742,25 @@ export class DeviceHub {
     if (this.pending.size >= 32) return json({ error: '本机 Agent 请求过多' }, 503);
     const id = crypto.randomUUID();
     return new Promise(resolve => {
+      let retryProbe;
       const finish = (response, status) => {
+        clearTimeout(retryProbe);
         clearTimeout(timer);
         this.pending.delete(id);
         resolve(json(response, status));
       };
-      const timer = setTimeout(() => finish({ error: '本机 Agent 工具调用超时' }, 504), probe ? 2500 : toolTimeout);
+      const timer = setTimeout(() => finish({ error: '本机 Agent 工具调用超时' }, 504), probe ? 7000 : toolTimeout);
       this.pending.set(id, { socket, finish, probe });
-      try {
-        socket.send(JSON.stringify(probe ? { type: 'ping', id } : { id, tool: name, args }));
-      } catch {
-        finish({ error: '本机 Agent 连接已断开' }, 503);
-      }
+      const send = () => {
+        try {
+          socket.send(JSON.stringify(probe ? { type: 'ping', id } : { id, tool: name, args }));
+        } catch {
+          finish({ error: '本机 Agent 连接已断开' }, 503);
+        }
+      };
+      // 只补发探活，沿用同一编号以接收迟到的首个响应。实际工具永不重发。
+      if (probe) retryProbe = setTimeout(send, 3000);
+      send();
     });
   }
 

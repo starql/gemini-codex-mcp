@@ -4,9 +4,9 @@
 
 A self-hosted MCP server for Google Gemini and OpenAI Codex CLI. Search local folders and Git repositories, run background coding tasks on a chosen Mac, and review the actual changes and command exit codes in Gemini.
 
-[下载 v2.2.0 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.2.0/mini-mcp-2.2.0.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
+[下载 v2.3.0 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.3.0/mini-mcp-2.3.0.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
 
-**v2.2 支持直接打开普通文件夹或包含多个仓库的父目录。** 你在自己的 Mac 上决定哪些目录可浏览、可派只读评审、可读写开发。无需给父目录初始化 Git。
+**v2.3 让 Gemini 直接审查提交、比较分支、逐行追溯代码。** 支持普通目录和多个仓库的共同父目录。 你在自己的 Mac 上决定哪些目录可浏览、可派只读评审、可读写开发。无需给父目录初始化 Git。
 
 ## 用起来是什么样
 
@@ -89,10 +89,14 @@ node agent/setup.mjs project list
 | `repo_list` | 空参数看设备。指定设备看项目，再指定项目看目录、正在执行的任务和最近进度 |
 | `code_search` | 用正则定位代码，可限制路径和文件类型 |
 | `file_read` | 按行读文本，默认 150 行，单次最多 1,000 行 |
-| `git_inspect` | 查看当前分支、Git 状态、提交和差异，可按文件缩小范围 |
+| `git_inspect` | 查看工作区或用 `commit` 传入提交哈希读取历史补丁，支持按文件和分页审查 |
 | `coder_start` | 异步启动任务，返回任务号 |
 | `coder_check` | 按任务号或请求号查询，拿到摘要、命令退出码和任务结束时的差异 |
 | `coder_stop` | 停止正在运行的任务，保留已发生的改动 |
+
+**让 Gemini 直接审查已提交的代码**。告诉它仓库别名和提交哈希，要求用 `git_inspect` 读取 `commit_diff`。无需导出补丁或启动 Codex。用具体 Git 仓库别名，长补丁把 `next_offset` 作为下一次的 `offset`，直到返回 null。合并提交与第一父提交比较。`excluded_count` 非零时有文件被过滤，不能声称已审完全部文件。
+
+**想比较分支？** 在 Gemini 里说「用 git_inspect 比较 feature 相对 main 从共同祖先开始的变化，按文件审查，别派单」。支持分支、标签、工作树、暂存栈、历史文件和逐行追溯。见[查询参数与示例](docs/operations.md#只读审查)。
 
 **怎么看结果？** `done` 说明程序正常退出。还要核对实际测试数、退出码和未验证项。若 `workspace_drift` 为 `true`，说明任务结束后工作区又变了，需要对当前版本重新确认。普通目录没有统一的 Git 差异，跨仓改动请按各子仓库分别验收。详见 [查单和验收](docs/operations.md#查单和验收)。
 

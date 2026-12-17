@@ -387,8 +387,8 @@ test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公�
   assert.match(init.instructions, /仅当用户明确指定 Antigravity App.*本机生成交接.*手动接班.*没有对应 MCP 工具/);
   assert.match(init.instructions, /access.*read 仅浏览.*review.*write.*implement/);
   assert.match(init.instructions, /workspace=true.*父目录及子目录.*不需要 git init/);
-  assert.equal(init.serverInfo.version, '2.2.0');
-  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.2.0' });
+  assert.equal(init.serverInfo.version, '2.3.0');
+  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.3.0' });
   const { tools } = (await sse(await f.invoke('tools/list'))).result;
   assert.equal(tools.length, 7);
   for (const { name, inputSchema } of tools) {
@@ -598,4 +598,60 @@ test('超时、断连、未知响应都保留原请求号且不重发，不泄�
   const check = await f.call('coder_check', { device: args.device, request_id: args.request_id });
   assert.equal(check.result.isError, true);
   assert.match(check.result.content[0].text, /GY.*状态未知.*request_id=req-0001.*active_jobs.*recent_jobs/);
+});
+
+test('探活只补发一次 ping，允许延迟响应，超时保持 unknown', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const socket = { readyState: 1, send(raw) { sent.push(JSON.parse(raw)); } };
+  const hub = new DeviceHub({ getWebSockets: () => [socket] });
+  const probe = () => hub.post('/status', { json: async () => ({}) });
+  const first = probe();
+  await Promise.resolve();
+  t.mock.timers.tick(3100);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].type, 'ping');
+  assert.deepEqual(sent[0], sent[1]);
+  hub.webSocketMessage(socket, JSON.stringify({ type: 'pong', id: sent[0].id }));
+  assert.equal((await (await first).json()).status, 'online');
+  const second = probe();
+  await Promise.resolve();
+  t.mock.timers.tick(7000);
+  assert.deepEqual(await (await second).json(), { status: 'unknown', reason: '探活超时' });
+  assert.equal(sent.length, 4);
+  assert.equal(hub.pending.size, 0);
+});
+
+test('历史补丁经 git_inspect 转发，拒绝任意修订表达式', async () => {
+  const f = await multiFixture();
+  const { instance, sockets } = f.hub(hubName(devices[0]));
+  const args = { device: devices[0].deviceId, project: 'demo', commit: 'abcdef0', offset: 100 };
+  let count = 0;
+  sockets.push({ readyState: 1, send(raw) {
+    const event = JSON.parse(raw);
+    count++;
+    assert.deepEqual(event.args, args);
+    instance.webSocketMessage(this, JSON.stringify({ id: event.id, result: count === 1 ? { commit: args.commit } : { unstaged_diff: "old" } }));
+  } });
+  assert.equal(content(await f.call('git_inspect', args)).commit, args.commit);
+  assert.equal((await f.call('git_inspect', { ...args, commit: 'HEAD~1' })).error.code, -32602);
+  assert.equal((await f.call('git_inspect', args)).result.isError, true);
+  assert.equal(count, 2);
+});
+
+test('仅五项查询声明只读，旧设备不能用工作区结果冒充指定视图', async () => {
+  const f = await multiFixture();
+  const { tools } = (await sse(await f.invoke('tools/list'))).result;
+  assert.deepEqual(tools.filter(x => x.annotations?.readOnlyHint).map(x => x.name),
+    ['repo_list', 'file_read', 'code_search', 'git_inspect', 'coder_check']);
+  const { instance, sockets } = f.hub(hubName(devices[0]));
+  sockets.push({ readyState: 1, send(raw) {
+    const { id, args } = JSON.parse(raw);
+    const result = args.view === 'branches' ? { view: args.view } : { status: 'legacy' };
+    instance.webSocketMessage(this, JSON.stringify({ id, result }));
+  } });
+  const inspect = view => f.call('git_inspect', { project: 'demo', device: devices[0].deviceId, view });
+  assert.equal(content(await inspect('branches')).view, 'branches');
+  assert.equal((await inspect('tags')).result.isError, true);
+  assert.equal((await inspect('push')).error.code, -32602);
 });

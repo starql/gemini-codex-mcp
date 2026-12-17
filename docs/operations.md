@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [安装与升级](setup.md)
 
-下文使用 2.2 多设备模式。命令默认在 `mini-mcp` 目录执行。配置和运行记录默认放在 `~/.ai-workbench`，自定义目录时，配对、启动和交接命令都要使用同一个 `AI_WORKBENCH_DIR`。
+下文使用 2.3 多设备模式。命令默认在 `mini-mcp` 目录执行。配置和运行记录默认放在 `~/.ai-workbench`，自定义目录时，配对、启动和交接命令都要使用同一个 `AI_WORKBENCH_DIR`。
 
 ## 管理项目、设备和账号
 
@@ -150,7 +150,7 @@ tail -n 5 "$HOME/.ai-workbench/run/mini-mcp-multi.log"
 | 现象 | 先检查 |
 | --- | --- |
 | 没有自定义应用入口 | 对照 [Gemini 要求](https://support.google.com/gemini/answer/17209137?hl=en) 检查个人账号、地区、语言和历史记录设置，在网页版关联 |
-| `/health` 正常但无法关联 | 确认新部署的版本为 2.2.0，检查 `/mcp` 及 OAuth 发现文档。旧单机地址迁移后会返回 404。未授权的 MCP POST 返回 401 属于正常行为 |
+| `/health` 正常但无法关联 | 确认新部署的版本为 2.3.0，检查 `/mcp` 及 OAuth 发现文档。旧单机地址迁移后会返回 404。未授权的 MCP POST 返回 401 属于正常行为 |
 | 503 | 核对设备表、签名密钥、授权口令和 Worker 的 `DEVICE_HUB` 绑定。部分新配置缺失时服务会拒绝请求 |
 | 设备离线或关闭码 1006 | 确认 Mac 醒着、Agent 正在运行、代理可用、设备名和配对摘要匹配 |
 | 关闭码 4000 | 同一设备身份被新连接替换，旧 Agent 停止抢连。不要把一台电脑的配置复制到另一台 |
@@ -171,3 +171,22 @@ tail -n 5 "$HOME/.ai-workbench/run/mini-mcp-multi.log"
 ### 任务状态未知
 
 先核对原机的进程、当前 Git 状态和执行记录。确认其他任务已结束，停止本机 Agent，确认原任务及子进程、外部 App 均已停止写入。只有此时才运行 `node agent/handoff.mjs reconcile <job_id> --confirm-stopped`，再重新启动 Agent。命令只核对遗留的 `running` 或 `unknown` 任务，不会杀进程或判定验收通过。若提示锁归属不符，保留现场核查，不要直接删除锁文件。
+
+## 只读审查
+
+在 Gemini 中选定设备和具体 Git 仓库别名，再用 `git_inspect`。普通父目录没有统一历史。查询只访问本机已有 Git 数据，不执行 fetch、不切换分支、不消耗 Codex 派单额度。
+
+| 想了解什么 | 参数示例 |
+| --- | --- |
+| 当前状态、已暂存和未暂存差异 | 不传 view 和 commit |
+| 某次提交的补丁 | `commit=abcdef0`，合并提交只比较第一父提交 |
+| 两个版本之间的净变化 | `view=compare base=v1 ref=v2` |
+| 功能分支从共同祖先开始的改动 | `view=merge_base base=main ref=feature` |
+| 某个版本的文件全文 | `view=file ref=v1 path=src/app.js` |
+| 每行最后改动的提交 | `view=blame ref=main path=src/app.js` |
+| 跟随改名查最近最多 20 条提交 | `view=history path=src/app.js` |
+| 分支及本机远程跟踪分支、标签、工作树、stash 列表 | `view=branches`、`tags`、`worktrees`、`stash` 四选一 |
+
+`ref` 默认 HEAD，可填哈希、分支或标签。分支和标签同名时写完整名称，如 `refs/heads/main`。不要传 shell 命令或组合表达式。比较结果读 `commit_diff`，列表和文件读 `text`。长结果用 `next_offset` 作为下次 `offset`，其余参数保持一致，直到 null。审查移动中的分支时用返回的提交哈希固定版本。工作树列表隐去本机路径。过滤数 `excluded_count` 非零时应说明缺口。疑似密钥可能导致整个查询被拒绝。
+
+服务向客户端声明五个只读工具。Gemini 决定是否提示授权，提示本身不代表本机拒绝访问。派单和停止任务仍需单独判断。
