@@ -4,7 +4,7 @@
 
 A self-hosted MCP server for Google Gemini and OpenAI Codex CLI. Search local folders and Git repositories, run background coding tasks on a chosen Mac, and review the actual changes and command exit codes in Gemini.
 
-[下载 v2.3.0 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.3.0/mini-mcp-2.3.0.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
+[下载 v2.3.1 安装包](https://github.com/starql/gemini-codex-mcp/releases/download/v2.3.1/mini-mcp-2.3.1.zip) · [安装指南](docs/setup.md) · [日常管理与排障](docs/operations.md) · [MIT 许可](LICENSE)
 
 **v2.3 让 Gemini 直接审查提交、比较分支、逐行追溯代码。** 支持普通目录和多个仓库的共同父目录。 你在自己的 Mac 上决定哪些目录可浏览、可派只读评审、可读写开发。无需给父目录初始化 Git。
 
@@ -68,6 +68,12 @@ node agent/setup.mjs project list
 等任务结束后重启 Agent。让 Gemini 查 `repo_list`，看到 `work` 的 `access` 为 `write` 就可以派单。**给父目录授权会覆盖整个子树**，包括以后新增的目录。只想开放一个项目时，把路径换成那个项目的目录。
 
 想改成只读评审，运行 `node agent/setup.mjs project access work review`。只浏览用 `read`，取消登记用 `node agent/setup.mjs project remove work`。改完同样要重启 Agent。详见 [本机权限管理](docs/operations.md#在本机管理项目权限)。
+
+## 派单前要看什么
+
+明确要求的小修复和已经批准的方案，Gemini 简单说清解决什么问题、为什么这样改、预计有什么效果，就可以派单。新功能或有明显取舍时，先看推荐做法和风险再决定。只问「能不能做」不会授权写入。
+
+技术要求由 Gemini 整理给 Codex。查单后默认只汇报实际效果、验证结果和剩余风险。想看细节，直接说「展开测试记录和差异」。删除数据、提交、推送和发布需要明确授权。Gemini 客户端可能仍会弹出工具权限提示。
 
 ## 什么时候让 Codex 动手
 

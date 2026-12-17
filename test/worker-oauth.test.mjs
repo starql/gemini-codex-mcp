@@ -194,6 +194,16 @@ test('PIN 连错五次锁定，成功可重置未锁定计数', async () => {
   assert.equal((await check(f.env.OAUTH_PIN)).status, 429);
 });
 
+function checkCollaboration(text) {
+  assert.match(text, /只读查询.*讨论.*不代表授权写入/);
+  assert.match(text, /小修复.*已批准方案.*直接派单，不重复确认/);
+  assert.match(text, /新功能.*复杂重构.*大白话.*理由.*预期效果.*风险.*确认后再派单/);
+  assert.match(text, /删除数据、提交、推送和发布须分别有明确授权/);
+  assert.match(text, /不要把开发契约、内部提示词.*用户主动要求时再展示/);
+  assert.match(text, /自行核对真实差异和测试结果.*实际效果.*未验证项/);
+  assert.doesNotMatch(text, /派单前与用户确认开发契约|与用户确认方案后才调用/);
+}
+
 test('三种客户端认证均可兑换，错 PKCE 不消费授权码且并发重放只成功一次', async () => {
   const f = fixture();
   for (const method of ['none', 'client_secret_post', 'client_secret_basic']) {
@@ -215,6 +225,7 @@ test('三种客户端认证均可兑换，错 PKCE 不消费授权码且并发�
     assert.equal(tokens.expires_in, 2_592_000);
     assert.equal(tokens.token_type, 'Bearer');
     const response = await sse(await f.mcp({ jsonrpc: '2.0', id: 1, method: 'initialize' }, tokens.access_token));
+    checkCollaboration(response.result.instructions);
     assert.match(response.result.instructions, /repo_list.*code_search.*file_read.*分段.*coder_start/);
     assert.match(response.result.instructions, /立刻回复用户 job_id 并结束当前回合.*严禁在同一轮调用 coder_check/);
     assert.match(response.result.instructions, /等待用户告知任务已完成后，再调用一次 coder_check/);
@@ -377,6 +388,8 @@ test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公�
   }
   assert.equal((await (await f.send('/.well-known/oauth-protected-resource/mcp')).json()).resource, origin + '/mcp');
   const init = (await sse(await f.invoke('initialize'))).result;
+  checkCollaboration(init.instructions);
+  assert.match(init.instructions, /自行整理完整开发契约给 Codex/);
   assert.match(init.instructions, /设备.*严禁.*猜测.*禁止盲目重派/);
   assert.match(init.instructions, /Gemini 网页.*整段代码.*明确授权.*禁止自动提交、推送/);
   assert.match(init.instructions, /契约.*task.*contract.*验收标准.*验证要求/);
@@ -387,8 +400,8 @@ test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公�
   assert.match(init.instructions, /仅当用户明确指定 Antigravity App.*本机生成交接.*手动接班.*没有对应 MCP 工具/);
   assert.match(init.instructions, /access.*read 仅浏览.*review.*write.*implement/);
   assert.match(init.instructions, /workspace=true.*父目录及子目录.*不需要 git init/);
-  assert.equal(init.serverInfo.version, '2.3.0');
-  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.3.0' });
+  assert.equal(init.serverInfo.version, '2.3.1');
+  assert.deepEqual(await (await f.send('/health')).json(), { ok: true, name: 'mini-mcp', version: '2.3.1' });
   const { tools } = (await sse(await f.invoke('tools/list'))).result;
   assert.equal(tools.length, 7);
   for (const { name, inputSchema } of tools) {

@@ -6,7 +6,7 @@
 
 ## 1. 准备文件
 
-从 [Release](https://github.com/starql/gemini-codex-mcp/releases/tag/v2.3.0) 下载 `mini-mcp-2.3.0.zip` 并解压。GitHub 自动生成的 `Source code` 包不含共享规则，使用源码请先看[源码安装](#从源码安装与运行测试)。
+从 [Release](https://github.com/starql/gemini-codex-mcp/releases/tag/v2.3.1) 下载 `mini-mcp-2.3.1.zip` 并解压。GitHub 自动生成的 `Source code` 包不含共享规则，使用源码请先看[源码安装](#从源码安装与运行测试)。
 
 在终端进入解压后的 `mini-mcp` 目录。下文命令默认从这个目录运行。使用 Node.js 24.5+，本版本用 24.22.2 验证。
 
@@ -85,7 +85,7 @@ curl -fsSI "$worker_url/mcp"
 curl -fsS "$worker_url/.well-known/oauth-authorization-server"
 ```
 
-期望看到版本 `2.3.0`、MCP 入口返回 200，以及 OAuth 发现文档。这里验证的是云端。下一步才把 Mac 连上。
+期望看到版本 `2.3.1`、MCP 入口返回 200，以及 OAuth 发现文档。这里验证的是云端。下一步才把 Mac 连上。
 
 ## 5. 建立只读测试项目
 

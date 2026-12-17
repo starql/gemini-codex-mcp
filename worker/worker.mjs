@@ -34,7 +34,7 @@ export const TOOLS = [
     offset: { ...integer(0, 0), description: '补丁和 view 结果按 next_offset 继续读取' },
     project: string, path: string, include_diff: boolean, max_diff_chars: integer(60_000), log_n: integer(20, 0),
   }, ['project']),
-  tool('coder_start', '用户确认方案后启动异步代码任务', {
+  tool('coder_start', '按已有明确授权启动异步代码任务，无需重复确认', {
     project: string, task: string, engine: string, resume_id: string,
     model: { type: 'string', description: 'Codex 模型 ID，例如 gpt-6.2-sol；省略时由 Codex 选择。' },
     reasoning_effort: choice(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'Codex 推理档位，默认 high。'),
@@ -45,10 +45,18 @@ export const TOOLS = [
 ];
 
 const inspectCommit = '直接审查历史提交用 git_inspect(project=具体 Git 仓库别名, commit=哈希)，无需导出文件或派单。按 next_offset 续读至 null，检查 excluded_count，合并提交只对比第一父提交。';
+const collaboration = [
+  '用户要求读代码、分析或审查差异时直接用只读查询，不为取资料派单。仅讨论或问可行性不代表授权写入。',
+  '用户明确要求的小修复、已批准方案范围内的后续开发，简短说明解决什么问题、为什么这样做、预期效果，直接派单，不重复确认。用户要求先看方案时须等待。',
+  '新功能、复杂重构、范围扩大或有重大取舍时，若尚未获批，先用大白话说清问题、理由、预期效果和必要风险，给出一个推荐方案，只问需要用户决定的事，确认后再派单。',
+  '删除数据、提交、推送和发布须分别有明确授权，普通开发授权不包含这些操作。遵守项目限制。不要把开发契约、内部提示词、文件清单或验证命令当作审批材料，用户主动要求时再展示。',
+  '查单后自行核对真实差异和测试结果，用大白话先说实际效果，再说验证结果、未验证项和必要的下一步。不默认贴日志或完整补丁，不把任务退出等同于验收通过。',
+].join(' ');
 const instructions = [
+  collaboration,
   inspectCommit,
   '先调用 repo_list 查可用项目。优先用 code_search 定位，再用 file_read 分段读所需行，严禁整本翻阅大文件。',
-  '调用 repo_list 或 git_inspect 后，利用 recent_jobs 承接项目进度，优先查看 map_file 提示。调研和策划阶段只读，与用户确认方案后才调用 coder_start。',
+  '调用 repo_list 或 git_inspect 后，利用 recent_jobs 承接项目进度，优先查看 map_file 提示。调研和策划阶段只读，明确授权后才调用 coder_start。',
   '派单给 coder_start 前写清具体目标文件和验证命令。返工优先复用 recent_jobs 或 coder_check 中同一项目的 resume_id。',
   '用户指定 Codex 模型、推理或速度时，将其填入 coder_start 的 model、reasoning_effort 或 service_tier，不要只写进 task。推理和速度未指定时分别默认 high 和 ultrafast。',
   '若用户本轮上传了视频、音频或大量截图，先总结纯文本要点并提醒用户新开纯文本对话，再在新对话中改代码。',
@@ -57,17 +65,18 @@ const instructions = [
   '按真实测试结果和 Git diff 审核。需要完整差异时，按文件路径调用 git_inspect。',
   '关于项目工具回传过多的提醒，只在收到 context_hint 时，在该轮答复末尾转述一次。',
 ].join(' ');
-const multiInfo = { ...serverInfo, version: '2.3.0' };
+const multiInfo = { ...serverInfo, version: '2.3.1' };
 // 2.0 Agent 会忽略只读模式，同时隔离子协议和已有连接。
 const agentProtocol = 'mini-mcp-v2.1';
 const multiInstructions = [
+  collaboration,
   inspectCommit,
   'Gemini 网页只负责规划、派单和审查，给出目标和验收依据，不写或转交整段代码。未经用户明确授权不得派单，禁止自动提交、推送或发布。',
   '先用空参数 repo_list 查设备及在线状态，再按用户指定的 device 查该电脑的项目。新对话先确认设备，同一对话沿用明确选择。严禁猜测设备、自动切换设备或引擎、跨设备重试。',
   '按 repo_list 的 access 判断项目授权。read 仅浏览，review 可调研挑刺和只读评审，write 可用 coder_start 的 implement 写入。旧版没有 access 时按 allowCoder 判断。不得利用其他别名绕过授权。',
   'workspace=true 代表普通目录，允许按明确范围在父目录及子目录派单，不需要 git init。没有统一 Git 基线不表示没有写权限。按子仓库分别验收，非 Git 文件用 file_read 和实际测试核实。',
   '每次项目调用都传原样的 device。查看 map_file、active_jobs、recent_jobs 和 git_inspect 的分支与已有改动。用 code_search 定位，file_read 分段读必要行，保护已有工作。',
-  '派单前与用户确认开发契约。用 task 写明目标，contract 写清范围、约束、验收标准和验证要求，实施时列出目标文件与验证命令。按授权选 mode，research 只读调研，critique 只读挑刺，implement 实施或返工，review 独立只读审查。',
+  '派单前自行整理完整开发契约给 Codex，无需用户逐条审阅。用 task 写明目标，contract 写清范围、约束、验收标准和验证要求，实施时列出目标文件与验证命令。按授权选 mode，research 只读调研，critique 只读挑刺，implement 实施或返工，review 独立只读审查。',
   '返工说明实测差距，优先复用同设备、项目、引擎的实施 resume_id。独立 review 开新会话，不传 resume_id。按验收标准核对真实测试结果与 Git diff，必要时按文件用 git_inspect 核实。区分已验证、未验证和阻塞。',
   '用户指定 Codex 模型、推理或速度时，分别传 model、reasoning_effort、service_tier。推理和速度未指定时分别默认 high 和 ultrafast。',
   '每次新派单生成唯一且不含敏感信息的 request_id，原请求重试必须保留原号和参数，返工或变更任务用新号。coder_start 返回后立刻回复设备、项目、request_id 和 job_id 或错误并结束本轮，严禁同轮查单或轮询。',
@@ -93,7 +102,7 @@ function deviceTools(devices) {
     const properties = { device, ...inputSchema.properties };
     if (name === 'repo_list') return tool(name, '不传参数列出设备，传 device 列项目，再传 project 查看目录与任务', properties);
     if (name === 'coder_start') {
-      return tool(name, '用户明确授权后按约定模式异步派单。返回后结束本轮，严禁轮询。',
+      return tool(name, '按已有明确授权异步派单，不重复确认，不要求用户审阅技术提示词。返回后结束本轮，严禁轮询。',
         { ...properties, project: nonblank, task: nonblank, request_id: requestId, mode, contract },
         ['device', ...inputSchema.required, 'request_id', 'mode']);
     }
