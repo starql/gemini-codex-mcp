@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { menuStatus } from './menu-status.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -730,6 +731,9 @@ export function createAgent(config, { workbench = defaultWorkbench(), rules } = 
           }
           result.recent_jobs = coder.recentJobs(project);
           result.active_jobs = coder.activeJobs(project);
+          coder.attachUpdates(result, project);
+        } else if (name === 'file_read' || name === 'code_search') {
+          coder.attachUpdates(result, read.getProject(args.project));
         }
         return result;
       } catch (error) {
@@ -778,7 +782,10 @@ export function instanceLock(workbench) {
   };
 }
 
-export function connect(config, agent, endpoint, Socket = WebSocket) {
+let menu = () => {};
+
+export function connect(config, agent, endpoint, Socket = WebSocket, report = menu) {
+  report('connecting');
   const url = new URL(endpoint.href);
   const protocols = config.multiDevice ? ['mini-mcp-v2.1', 'auth.' + config.agentKey] : [];
   if (!config.multiDevice) url.searchParams.set('key', config.agentKey);
@@ -790,37 +797,68 @@ export function connect(config, agent, endpoint, Socket = WebSocket) {
   let failures = 0;
   let activeCalls = 0;
   let disconnectedTimer;
+  let probeTimeout;
+  let probe;
+  let lastCheck = -Infinity;
+  let conflict = false;
+  function log(message) {
+    console.error(new Date().toISOString(), 'mini-mcp', message);
+  }
+  function diagnose() {
+    if (Socket !== WebSocket || Date.now() - lastCheck < 60_000) return;
+    lastCheck = Date.now();
+    const target = new URL('/health', endpoint);
+    target.protocol = 'https:';
+    // No OAuth, device identifier or Agent credential in this request.
+    fetch(target, { redirect: 'error', signal: AbortSignal.timeout(5000) })
+      .then(response => {
+        void response.body?.cancel().catch(() => {});
+        log('断线时健康页 HTTP ' + response.status);
+      }, error => {
+        const code = error.cause?.code;
+        log('断线时健康页' + (error.name === 'TimeoutError' ? '超时' :
+          ['ECONNREFUSED','ENOTFOUND','ECONNRESET','ETIMEDOUT'].includes(code) ? '连接失败 ' + code : '不可达'));
+      });
+  }
   function offline() {
     if (closed || disconnectedTimer) return;
     disconnectedTimer = setTimeout(() => notifyCompletion('offline'), 60_000);
     disconnectedTimer.unref();
   }
-  function schedule() {
+  function schedule(reason, code) {
     if (closed || retry) return;
     offline();
-    const delay = Math.min(15_000, 1_000 * 2 ** Math.min(failures++, 4));
-    retry = setTimeout(() => { retry = undefined; open(); }, delay + Math.random() * 500);
+    const delay = Math.min(5000, 350 * 2 ** Math.min(failures++, 4)) + Math.floor(Math.random() * 250);
+    report('offline', reason, code);
+    log(reason + '，' + delay + 'ms 后重试');
+    if (failures >= 2 || code === 1006) diagnose();
+    retry = setTimeout(() => { retry = undefined; open(); }, delay);
   }
   function open() {
     let connection;
-    try { connection = new Socket(url, protocols); } catch { schedule(); return; }
+    try { connection = new Socket(url, protocols); } catch { schedule('连接异常'); return; }
     socket = connection;
     let lastPong = Date.now();
     let connectedAt;
+    let confirmed = false;
     const current = () => !closed && socket === connection;
     function retire(reason, code) {
       if (!current()) return;
       socket = undefined;
       clearTimeout(watchdog);
       clearInterval(heartbeat);
+      clearTimeout(probeTimeout);
+      probeTimeout = probe = undefined;
       if (code === 4000 && config.multiDevice) {
+        conflict = true;
+        report('conflict');
+        clearTimeout(disconnectedTimer);
         notifyCompletion('offline');
-        console.error('mini-mcp 设备被另一连接替换（关闭码 4000），暂停重连。请核对两台电脑的设备名和密钥。');
+        log('设备被另一连接替换（关闭码 4000），暂停重连。请核对两台电脑的设备名和密钥。');
         return;
       }
       if (connectedAt !== undefined && lastPong - connectedAt >= 30_000) failures = 0;
-      console.error(`mini-mcp Agent ${reason}，将退避重连。`);
-      schedule();
+      schedule(reason, code);
       // 代理失联时 close 回调可能一直不来，重连不依赖旧连接完成关闭。
       if (code === undefined) {
         try { connection.close(); } catch {}
@@ -837,15 +875,25 @@ export function connect(config, agent, endpoint, Socket = WebSocket) {
         return;
       }
       clearTimeout(watchdog);
-      clearTimeout(disconnectedTimer);
-      disconnectedTimer = undefined;
       connectedAt = Date.now();
       lastPong = connectedAt;
-      console.log('mini-mcp Agent 已连接。');
+      report('connecting');
+      let lastTick = connectedAt;
+      probe = (reason = '心跳超时') => {
+        if (!current() || probeTimeout) return;
+        report('checking');
+        probeTimeout = setTimeout(() => retire(reason), reason === '心跳超时' ? 10000 : 5000);
+        send({ type: 'ping' });
+      };
       heartbeat = setInterval(() => {
-        if (Date.now() - lastPong >= 30_000) retire('心跳超时');
+        const now = Date.now();
+        if (!current()) return;
+        if (now - lastTick > 18_000 || now < lastTick) probe('唤醒后无响应');
+        else if (now - lastPong >= 20_000) probe();
         else send({ type: 'ping' });
+        lastTick = now;
       }, 10_000);
+      send({ type: 'ping' });
     });
     connection.addEventListener('message', async event => {
       if (!current()) return;
@@ -853,7 +901,17 @@ export function connect(config, agent, endpoint, Socket = WebSocket) {
       let request;
       try { request = JSON.parse(event.data); } catch { return; }
       if (!plainObject(request)) return;
-      if (request.type === 'pong') { lastPong = Date.now(); return; }
+      if (request.type === 'pong') {
+        clearTimeout(disconnectedTimer);
+        disconnectedTimer = undefined;
+        clearTimeout(probeTimeout);
+        probeTimeout = undefined;
+        if (!confirmed) console.log(new Date().toISOString(), 'mini-mcp Agent 已连接。');
+        confirmed = true;
+        lastPong = Date.now();
+        report('online');
+        return;
+      }
       if (request.type === 'ping') { send({ type: 'pong', id: request.id }); return; }
       const { id, tool, args } = request;
       if (typeof id !== 'string' || id.length > 100 || typeof tool !== 'string') return;
@@ -878,14 +936,25 @@ export function connect(config, agent, endpoint, Socket = WebSocket) {
     });
   }
   open();
-  return () => {
+  const stop = () => {
     closed = true;
+    clearTimeout(probeTimeout);
+    report('stopped');
     clearTimeout(disconnectedTimer);
     clearTimeout(retry);
     clearTimeout(watchdog);
     clearInterval(heartbeat);
     socket?.close();
   };
+  stop.recheck = () => {
+    if (closed || conflict) return;
+    if (retry) {
+      clearTimeout(retry);
+      retry = undefined;
+      open();
+    } else probe?.('主动探测无响应');
+  };
+  return stop;
 }
 
 const MAX_JOBS = 50;
@@ -903,8 +972,8 @@ const CODEX_SERVICE_TIERS = new Map([['standard', 'default'], ['fast', 'fast'], 
 const CODEX_SESSION_TAIL_BYTES = 1024 * 1024;
 const CODER_HIDDEN_LINE = '[已隐藏疑似密钥行]';
 
-function notifyCompletion(status) {
-  const message = {
+function notifyCompletion(status, job) {
+  let message = {
     done: 'mini-mcp 任务已完成，可回 Gemini 查结果',
     failed: 'mini-mcp 任务失败，可回 Gemini 查结果',
     timeout: 'mini-mcp 任务超时，可回 Gemini 查结果',
@@ -913,6 +982,12 @@ function notifyCompletion(status) {
     offline: 'mini-mcp 连接中断，请检查本机 Agent',
   }[status];
   if (!message) return;
+  if (job) {
+    const seconds = Math.max(0, Math.round((job.finished_at - job.started_at) / 1000));
+    const passed = job.checks?.filter(check => check.exit_code === 0).length ?? 0;
+    const checks = job.checks?.length ? '，已记录检查成功 ' + passed + '/' + job.checks.length : '';
+    message = message.split('，')[0] + '，耗时 ' + seconds + ' 秒' + checks;
+  }
   console.log(`\x07${message}`);
   if (process.platform !== 'darwin' || process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test') return;
   try {
@@ -1072,6 +1147,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     critique: jobNumber(limits.critique, 2500, 200, 4000, 'limits.critique'),
     review: jobNumber(limits.review, 2500, 200, 4000, 'limits.review'),
   };
+  const waitSeconds = jobNumber(config.waitSeconds, 0, 0, 20, 'waitSeconds');
   const diffBudget = jobNumber(limits.diff, 4000, 200, 12000, 'limits.diff');
   timing(config, 'implement');
   // 新设备不能读取迁移前或其他设备留下的任务、日志与会话。
@@ -1117,6 +1193,34 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
   const persistedFinishedIds = () => new Set([...jobs.values()].filter(finished).map(job => job.job_id));
   let persisted = persistedFinishedIds();
   const running = new Map();
+  const pending = new Set();
+
+  async function startAndWait(args) {
+    const result = start(args);
+    const state = running.get(result.job_id);
+    if (!waitSeconds || result.replayed || !state || ['complex', 'integration'].includes(args.size)) return result;
+    let timer;
+    try {
+      await Promise.race([state.closed, new Promise(resolve => {
+        timer = setTimeout(resolve, waitSeconds * 1000);
+      })]);
+    } finally { clearTimeout(timer); }
+    if (running.has(result.job_id)) return result;
+    return check({ job_id: result.job_id, tail_lines: 0, include_diff: false });
+  }
+
+  function attachUpdates(result, project) {
+    if (!pending.size) return;
+    const recent = result.recent_jobs ?? recentJobs(project);
+    const updates = recent.filter(item => pending.has(item.job_id));
+    if (!updates.length) return;
+    if (result.recent_jobs) {
+      for (const item of updates) item.new_result = true;
+    } else {
+      result.job_updates = updates;
+    }
+    for (const item of updates) pending.delete(item.job_id);
+  }
   let saveTimer;
   let closing = false;
 
@@ -1223,6 +1327,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     while (jobs.size >= MAX_JOBS) {
       const inactive = [...jobs.values()].find(job => !['running', 'unknown'].includes(job.status) && !processGroupAlive(job.pid));
       if (!inactive) throw new Error('任务槽已满，请等待任务结束。');
+      pending.delete(inactive.job_id);
       jobs.delete(inactive.job_id);
     }
   }
@@ -1535,6 +1640,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
       job.finished_at = Date.now();
       job.reason = committing ? '提交准备失败，请检查本机索引和 HEAD 后再操作。' : '本机登记或引擎启动失败，未执行任务。';
       try { persist(); } catch {}
+      menu('startup_failed');
       notifyCompletion('failed');
       throw new Error(job.reason);
     }
@@ -1543,6 +1649,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     const closed = new Promise(resolve => { resolveClosed = resolve; });
     const state = { child, closed, desired: null, kill: null };
     running.set(job.job_id, state);
+    menu('running');
     logStream(child.stdout, job, 'stdout', true);
     logStream(child.stderr, job, 'stderr', false);
     child.stdin.on('error', () => {});
@@ -1629,7 +1736,9 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
         console.error('mini-mcp ' + job.reason);
       }
       if (!job.pid && !release()) console.error('mini-mcp 无法释放项目占用，请人工核对。');
-      notifyCompletion(job.status);
+      menu(job.status === 'stopped' ? 'stopped_job' : job.status);
+      if (waitSeconds) pending.add(job.job_id);
+      notifyCompletion(job.status, waitSeconds ? job : undefined);
       resolveClosed();
     });
     try {
@@ -1689,6 +1798,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
           : '证据不完整或无法核实工作区，请补充验证。';
       }
     }
+    pending.delete(job.job_id);
     return result;
   }
 
@@ -1711,7 +1821,7 @@ function createCoder({ config, workbench, getProject, evidence, git, assertSafe,
     }));
   }
 
-  return { start, check, stop, close, recentJobs, activeJobs, busy: () => running.size > 0,
+  return { start: startAndWait, attachUpdates, check, stop, close, recentJobs, activeJobs, busy: () => running.size > 0,
     snapshot: project => evidence.capture(project).fingerprint };
 }
 
@@ -1779,6 +1889,7 @@ async function main() {
     endpoint.pathname = `/u/${config.deviceId}/agent`;
   } catch { throw new Error('workerUrl 必须是 HTTPS 或 WSS 源地址。'); }
   const unlock = instanceLock(workbench);
+  menu = menuStatus(workbench);
   // 被另一台同身份设备替换时不再抢连，等已有任务自然结束后释放锁。
   process.once('exit', unlock);
   let agent;
@@ -1798,6 +1909,7 @@ async function main() {
   try {
     agent = config.multiDevice ? liveAgent(config, configPath, { workbench }) : createAgent(config, { workbench });
     disconnect = connect(config, agent, endpoint);
+    if (process.platform === 'darwin') process.on('SIGWINCH', disconnect.recheck);
     process.once('SIGINT', () => void stop());
     process.once('SIGTERM', () => void stop());
   } catch (error) {

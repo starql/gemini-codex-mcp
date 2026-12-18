@@ -1118,7 +1118,8 @@ test('握手和心跳超时不依赖 close，旧连接不能派单，设备替�
     close() {} // 代理卡住，不返回关闭事件
   }
   let calls = 0;
-  const stop = connect({ multiDevice: true }, { call() { calls++; } }, new URL('wss://example.invalid'), Socket);
+  const states = [];
+  const stop = connect({ multiDevice: true }, { call() { calls++; } }, new URL('wss://example.invalid'), Socket, state => states.push(state));
   t.after(stop);
   const tick = ms => t.mock.timers.tick(ms);
   tick(15000);
@@ -1129,12 +1130,18 @@ test('握手和心跳超时不依赖 close，旧连接不能派单，设备替�
   tick(2600);
   assert.equal(sockets.length, 3);
   sockets[2].open();
+  assert.equal(states.at(-1), 'connecting');
+  sockets[1].emit('message', { data: '{"type":"pong"}' });
+  assert.equal(states.at(-1), 'connecting');
+  sockets[2].emit('message', { data: '{"type":"pong"}' });
+  assert.equal(states.at(-1), 'online');
   sockets[1].emit('message', { data: JSON.stringify({ id: 'old', tool: 'coder_start' }) });
   sockets[1].emit('close', { code: 1006 });
   assert.equal(calls, 0);
   tick(5000);
   assert.equal(sockets.length, 3);
   sockets[2].emit('close', { code: 4000 });
+  assert.equal(states.at(-1), 'conflict');
   tick(60000);
   assert.equal(sockets.length, 3);
 });
@@ -1280,4 +1287,35 @@ test('预检、联网和规模按项目生效，配置热更新下调权限，�
   await assert.rejects(start({}), /浏览/);
   fs.writeFileSync(file, '{');
   assert.throws(() => start({}), /配置/);
+});
+
+test('短等待直接回传完成与失败，不吐日志、不重复提醒', async t => {
+  const {call, notices} = fixture(t, {waitSeconds: 12, engines: {
+    mock: {type: 'command', command: '/bin/sh', args: ['-c', 'task=$(cat); echo example; echo diagnostic >&2; if [ "$task" = fail ]; then exit 2; fi']},
+  }});
+  for (const [task,status,code] of [['edit','done',0],['fail','failed',2]]) {
+    const result = await call('coder_start', {project:'demo',engine:'mock',task});
+    assert.equal(result.status,status);
+    assert.equal(result.exit_code,code);
+    for (const key of ['stdout','stderr','git']) assert.equal(result[key],undefined);
+    assert.match(notices.at(-1),/耗时 \d+ 秒$/);
+    const read = await call('file_read',{project:'demo',path:'code.txt'});
+    assert.equal(read.job_updates,undefined);
+  }
+});
+
+test('超出短等待后继续执行，同项目只带回一次，重复请求不重派', async t => {
+  const {call,notices} = fixture(t, {waitSeconds:1, engines: {
+    mock: {type: 'command', command: '/bin/sh', args: ['-c', 'cat >/dev/null; sleep 1.5']},
+  }});
+  const args = {project:'demo',engine:'mock',task:'slow',request_id:'test-wait-0001'};
+  const result = await call('coder_start',args);
+  assert.equal(result.status,'running');
+  assert.equal((await call('coder_start',args)).job_id,result.job_id);
+  const read = project => call('file_read',{project,path:'code.txt'});
+  await eventually(() => notices.length, n => n === 1);
+  assert.equal((await read('other')).job_updates,undefined);
+  const updates = (await read('demo')).job_updates;
+  assert.deepEqual(updates.map(j=>j.job_id),[result.job_id]);
+  assert.equal((await read('demo')).job_updates,undefined);
 });

@@ -395,6 +395,7 @@ test('多设备共用一个 OAuth 入口，禁用旧凭据和旧路径，只公�
   assert.match(init.instructions, /契约.*task.*contract.*验收标准.*验证要求/);
   assert.match(init.instructions, /research 只读调研.*critique 只读挑刺.*implement 实施或返工.*review 独立只读审查/);
   assert.match(init.instructions, /独立 review 开新会话.*不传 resume_id/);
+  assert.match(init.instructions, /已返回终态.*job_updates.*new_result/);
   assert.match(init.instructions, /自动切换设备或引擎.*request_id.*严禁同轮查单或轮询.*原设备只调用一次 coder_check/);
   assert.match(init.instructions, /needs_decision.*用户决策.*unknown.*核对进程和工作树/);
   assert.match(init.instructions, /仅当用户明确指定 Antigravity App.*本机生成交接.*手动接班.*没有对应 MCP 工具/);
